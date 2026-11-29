@@ -1779,10 +1779,13 @@ async function loadList(q){
   const totAll=totRes?.count??0, totComp=compRes?.count??0, totOpen=Math.max(0,totAll-totComp);
   // how much of each planned quantity has actually been made, for the rows on
   // screen only. One call for the page rather than one per row.
-  PROG={};
+  PROG={}; PROGERR=null;
   if(data && data.length){
-    const { data:pg }=await db.rpc("record_progress",{ p_ids:data.map(r=>r.id) })
-      .then(r=>r,()=>({data:null}));
+    const { data:pg, error:perr }=await db.rpc("record_progress",{ p_ids:data.map(r=>r.id) })
+      .then(r=>r,e=>({data:null,error:e}));
+    // swallowing this is how "no quantities" becomes indistinguishable from
+    // "zero produced", which is exactly the confusion it caused
+    if(perr) PROGERR=String(perr.message||perr);
     (pg||[]).forEach(x=>{ PROG[x.record_id]={ made:Number(x.produced_qty||0), days:Number(x.days||0) }; });
   }
   const shownTotal=stF==="completed"?totComp:(stF==="open"?totOpen:totAll);
@@ -1792,7 +1795,23 @@ async function loadList(q){
     <div class="cnt open"><span class="n">${fmt(totOpen)}</span><span class="l">Open</span></div>
     <div class="cnt-div"></div>
     <div class="cnt done"><span class="n">${fmt(totComp)}</span><span class="l">Completed</span></div>
+    ${(()=>{
+      // totals for the rows on screen, not for the whole filter, because the
+      // list is paged and a total that counted rows nobody can see would be
+      // a number with no way to check it
+      const planned=(data||[]).reduce((a,r)=>a+(Number(r.planned_qty)||0),0);
+      const made=(data||[]).reduce((a,r)=>a+(PROG[r.id]?PROG[r.id].made:0),0);
+      const known=(data||[]).filter(r=>PROG[r.id]).length;
+      if(!planned && !made) return "";
+      return `<div class="cnt-div"></div>
+        <div class="cnt"><span class="n">${fmt(planned)}</span><span class="l">Planned pcs${data.length<totAll?" on this page":""}</span></div>
+        <div class="cnt-div"></div>
+        <div class="cnt" title="From worker entries at the final assembly stage">
+          <span class="n" style="color:var(--orange)">${fmt(made)}</span>
+          <span class="l">Produced pcs${known<data.length?` (${known} of ${data.length} rows)`:""}</span></div>`;
+    })()}
     ${stF!=="all"?`<span class="cnt-note">showing ${stF==="open"?"open":"completed"} only</span>`:""}
+    ${PROGERR?`<span class="cnt-note" style="color:var(--hold)">Produced quantities unavailable: ${esc(PROGERR)}</span>`:""}
   </div>`;
   if(error){
     if(isJwtErr(error)&&await recoverSession()) return loadList(q);
@@ -2655,8 +2674,8 @@ function paintRecQty(entries){
   const skipped=(entries||[]).length-kept.length;
   box.innerHTML=`<div class="rq">
     <div class="rq-main">
-      <div><b>${nfm(made)}</b><span>produced</span></div>
-      <div><b>${planned==null?"\u2014":nfm(planned)}</b><span>planned</span></div>
+      <div><b>${nfm(made)}</b><span>produced, from worker entries</span></div>
+      <div><b>${planned==null?"\u2014":nfm(planned)}</b><span>planned on the order</span></div>
       <div><b${left?' style="color:var(--orange)"':''}>${left==null?"\u2014":nfm(left)}</b><span>remaining</span></div>
       ${planned!=null?`<div class="rq-track" title="${pct}% of the planned quantity"><i style="width:${pct}%"></i></div>`:""}
     </div>
@@ -2671,19 +2690,19 @@ function paintRecQty(entries){
    Produced is what the final assembly stage logged, so it is the same number
    the report and the dashboard show. A record with no entries yet reads as
    nothing made rather than as complete, which is the honest state. */
-let PROG={};
+let PROG={}, PROGERR=null;
 
 function qtyLine(r){
   const planned=r.planned_qty==null?null:Number(r.planned_qty);
   const made=PROG[r.id]?PROG[r.id].made:null;
   const days=PROG[r.id]?PROG[r.id].days:0;
   if(planned==null && made==null) return "";
-  if(made==null) return `<div class="qbar"><span class="qnum">${nfm(planned)}</span> planned</div>`;
+  if(made==null) return `<div class="qbar"><span class="qnum">${nfm(planned)}</span> planned, nothing logged yet</div>`;
   const left=planned==null?null:Math.max(0,planned-made);
   const pct=planned?Math.min(100,Math.round(made/planned*100)):0;
   const tone=planned==null?"":(made>=planned?"done":(made>0?"part":"none"));
   return `<div class="qbar" data-q="${tone}">
-    <span class="qnum">${nfm(made)}</span>${planned!=null?` of <span class="qnum">${nfm(planned)}</span>`:""} made
+    <span class="qnum">${nfm(made)}</span>${planned!=null?` of <span class="qnum">${nfm(planned)}</span> planned`:""} produced
     ${planned!=null?`<span class="qtrack"><i style="width:${pct}%"></i></span><span class="qpct">${pct}%</span>`:""}
     ${left?`<span class="qleft">${nfm(left)} left</span>`:""}
     ${days>1?`<span class="qdays" title="Built up over ${days} days">${days} days</span>`:""}
@@ -2747,15 +2766,17 @@ async function renderReport(){
   await drawReport();
 }
 
-let RPDATA={ daily:[], att:[] };
+let RPDATA={ daily:[], att:[], byDay:{} };
 
 async function drawReport(){
   const body=document.getElementById("rpBody");
   body.innerHTML=`<div class="spinner"></div>`;
   const args={ p_from:RPFROM||null, p_to:RPTO||null };
-  const [dR,aR]=await Promise.all([
+  const [dR,aR,wR,mR]=await Promise.all([
     db.rpc("production_daily",args),
-    db.rpc("production_attendance",args)
+    db.rpc("production_attendance",args),
+    db.rpc("production_day_workers",args).then(r=>r,()=>({data:null})),
+    db.rpc("pts_counting_mode").then(r=>r,()=>({data:null}))
   ]);
   if(dR.error){
     const missing=/function|does not exist|schema cache/i.test(dR.error.message||"");
@@ -2764,9 +2785,13 @@ async function drawReport(){
       : "Could not load the report: "+esc(dR.error.message)}</div></div>`;
     return;
   }
-  RPDATA={ daily:dR.data||[], att:aR.data||[] };
-  const warn=STAGES.length>1 && !STAGES.some(s=>s.is_final)
-    ? `<div class="banner show err">No stage is marked as final assembly, so every stage is being counted. A job that passed through two stages is counted twice here. Set it on the People screen, Production stages tab.</div>`
+  RPDATA={ daily:dR.data||[], att:aR.data||[],
+           byDay:Object.fromEntries(((wR&&wR.data)||[]).map(x=>[x.day,x])) };
+  // said from what the database reports rather than from what the stage list
+  // looks like, because the two disagreeing is the whole problem
+  const mode=(mR&&mR.data&&mR.data[0])||null;
+  const warn=(mode && !mode.final_stage && Number(mode.staged_entries)>0)
+    ? `<div class="banner show err">No stage is marked as final assembly, so every entry is being counted. ${nfm(mode.staged_entries)} entries carry a stage, and a job that crossed two of them is counted twice in these figures. Set the final assembly stage on the People screen, Production stages tab.</div>`
     : "";
   body.innerHTML=warn+(RPTAB==="att"?attHtml():RPTAB==="week"?weekHtml():dailyHtml());
   const x=document.getElementById("rp-xls");
@@ -2796,6 +2821,9 @@ const RPSTYLE=`<style>
   td.num,th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
   tr.rp-tot td{font-weight:800;border-top:2px solid var(--line)}
   tr.rp-dayhead td{background:var(--bg);font-weight:700;letter-spacing:.4px}
+  tr.rp-whorow td{border-top:none;padding-top:0;font-size:12.5px;color:var(--muted);line-height:1.5}
+  tr.rp-whorow b{letter-spacing:.5px;text-transform:uppercase;font-size:10.5px;margin-right:6px;color:var(--navy)}
+  html[data-theme="dark"] tr.rp-whorow b{color:#aeb3ff}
 </style>`;
 
 function dailyHtml(){
@@ -2818,7 +2846,10 @@ function dailyHtml(){
       <td class="num">${nfm(r.workers)}</td>
       <td class="num">${hhmm(r.minutes)}</td>
       <td class="num">${Number(r.minutes)?(Number(r.produced_qty)/(Number(r.minutes)/60)).toFixed(1):""}</td>
-    </tr>`).join("")}
+    </tr>
+    ${(RPDATA.byDay[r.day]&&RPDATA.byDay[r.day].workers&&RPDATA.byDay[r.day].workers.length)
+      ? `<tr class="rp-whorow"><td colspan="8"><b>Who</b> ${RPDATA.byDay[r.day].workers.map(esc).join(", ")}</td></tr>`
+      : ""}`).join("")}
     <tr class="rp-tot"><td>Total</td><td></td>
       <td class="num">${nfm(tot("produced_qty"))}</td>
       <td class="num" title="Left blank on purpose. A record worked over three days appears on all three, so adding the column up would count it three times.">&mdash;</td>
@@ -2919,12 +2950,13 @@ function exportReport(){
       e:{r:Math.max((ws["!ref"]?XLSX.utils.decode_range(ws["!ref"]).e.r:1),1), c:widths.length-1}})};
     return ws; };
 
-  const d=[["Day","Weekday","Week","Pieces","Records","Orders","Workers","Minutes","Pieces per labour hour"],
+  const d=[["Day","Weekday","Week","Pieces","Records","Orders","Workers","Minutes","Pieces per labour hour","Who worked"],
     ...RPDATA.daily.map(r=>[r.day, new Date(r.day+"T00:00:00").toLocaleDateString("en-GB",{weekday:"long"}),
       isoWeek(r.day), Number(r.produced_qty||0), Number(r.records||0), Number(r.orders||0),
       Number(r.workers||0), Number(r.minutes||0),
-      Number(r.minutes)?Number((Number(r.produced_qty)/(Number(r.minutes)/60)).toFixed(2)):""])];
-  XLSX.utils.book_append_sheet(wb, W(XLSX.utils.aoa_to_sheet(d),[12,12,11,10,9,8,9,10,20]), "By day");
+      Number(r.minutes)?Number((Number(r.produced_qty)/(Number(r.minutes)/60)).toFixed(2)):"",
+      ((RPDATA.byDay[r.day]||{}).workers||[]).join(", ")])];
+  XLSX.utils.book_append_sheet(wb, W(XLSX.utils.aoa_to_sheet(d),[12,12,11,10,9,8,9,10,20,60]), "By day");
 
   const w=[["Week","From","To","Pieces","Days worked","Average per day","Minutes"],
     ...byWeek().map(r=>[r.week,r.first,r.last,r.produced_qty,r.days,Math.round(r.produced_qty/r.days),r.minutes])];
@@ -5467,7 +5499,7 @@ function nlcmSetup(){
 
 
 
-const NLC_BUILD = "2026-11-25 19:30";
+const NLC_BUILD = "2026-11-25 20:40";
 /* Baked into the file at export, unlike APP_VERSION which comes from the
    app_releases table and therefore reads the same before and after an
    upload. This is how you tell which build a browser actually has. */
