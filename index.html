@@ -765,6 +765,98 @@ function moLink(r, body, cls){
   if(r&&r.odoo_mo_id) return `<a href="${ODOO_BASE}/web#id=${r.odoo_mo_id}&model=mrp.production&view_type=form" target="_blank" rel="noopener" class="${cls||""}" title="Open ${esc(r.mo_number||"MO")} in Odoo" onclick="event.stopPropagation()">${body}</a>`;
   return `<span class="${cls||""}" title="${esc(r&&r.mo_number||"")}">${body}</span>`;
 }
+/* Creating the MO is one action, not three. Odoo makes it, the number and the
+   id come back, and the record is stamped with both plus the MO created flag,
+   so nobody has to retype a number they just watched appear.
+   The MO itself belongs to the plan, because that is what Odoo is given, so a
+   record with no plan behind it cannot do this and says so. */
+function moActBtn(r){
+  if(!r||!may("records","edit")) return "";
+  if(r.odoo_mo_id) return "";
+  if(!r.plan_id) return `<button class="btn ghost sm" type="button" disabled title="This record was created straight in the console, so there is no plan for Odoo to build an MO from. Make it in Odoo and paste the link above.">\u2699 Create MO in Odoo</button>`;
+  return `<button class="btn ghost sm" id="f-mo-make" type="button" title="Create a draft manufacturing order in Odoo from this record's plan">\u2699 Create MO in Odoo</button>`;
+}
+async function stampMO(btn, lbl, mo, moId, okMsg){
+  btn.textContent="Saving\u2026";
+  const { data, error }=await db.rpc("set_record_mo",{ p_id:current.id, p_mo:mo, p_mo_id:moId==null?null:Number(moId) });
+  if(error){
+    btn.disabled=false; btn.textContent=lbl;
+    const missing=error.code==="PGRST202"||/could not find the function/i.test(error.message||"");
+    // The MO exists in Odoo either way, so say so rather than letting it look
+    // like nothing happened.
+    return banner(missing
+      ? `The MO is ${mo} in Odoo, but this record could not be stamped because batch61.sql has not been run yet. Type ${mo} into the MO number field above for now.`
+      : `The MO is ${mo} in Odoo, but saving it onto this record failed: ${error.message}`);
+  }
+  current=data;
+  const set=(id,val)=>{ const el=document.getElementById(id); if(el) el.value=val; };
+  set("f-mo", data.mo_number||"");
+  set("f-moid", data.odoo_mo_id==null?"":String(data.odoo_mo_id));
+  const c=document.getElementById("f-mocreated"); if(c) c.checked=!!data.mo_created;
+  const box=document.getElementById("moAct"); if(box) box.innerHTML=moActBtn(data);
+  banner(okMsg,true);
+  try{ renderAudit(); }catch(e){}
+}
+async function consoleCreateMO(btn){
+  const r=current;
+  if(!r||!r.plan_id) return;
+  const lbl=btn.textContent;
+  btn.disabled=true; btn.textContent="Checking the plan\u2026";
+  const { data:plan, error:pe }=await db.from("planned_records").select("*").eq("id",r.plan_id).maybeSingle();
+  if(pe||!plan){
+    btn.disabled=false; btn.textContent=lbl;
+    return banner(pe?("Could not read the plan: "+pe.message)
+                    :"The plan behind this record is gone, so there is nothing to build an MO from.");
+  }
+
+  // Planning may have made it already. Linking the one that exists beats
+  // creating a second MO for the same work.
+  if(plan.odoo_mo){
+    const ok=confirm(`This plan already has an MO in Odoo:\n\n  ${plan.odoo_mo}\n\n`+
+      `Link that MO to this record?\n\nIf it was deleted in Odoo, cancel and recreate it from the planning board instead.`);
+    if(!ok){ btn.disabled=false; btn.textContent=lbl; return; }
+    return stampMO(btn, lbl, plan.odoo_mo, plan.odoo_mo_id, `Linked MO ${plan.odoo_mo} to this record.`);
+  }
+
+  const miss=[];
+  if(!plan.odoo_variant_id) miss.push("the Odoo product reference");
+  if(!(plan.planned_qty??plan.so_qty)) miss.push("a planned quantity");
+  if(!plan.planned_date) miss.push("a planned week");
+  if(miss.length){
+    btn.disabled=false; btn.textContent=lbl;
+    return banner("The plan is missing "+miss.join(", ")+". Fill that in on the planning board, then try again.");
+  }
+  // odoo-sync refuses unless stock is confirmed. Saying so here saves a round
+  // trip to Odoo that can only come back as an error.
+  if(plan.bom_stock_status!=="In Stock"){
+    btn.disabled=false; btn.textContent=lbl;
+    return banner(`Odoo will not take the MO until the BOM stock is confirmed in PTS. This plan is ${plan.bom_stock_status?String(plan.bom_stock_status).toLowerCase():"not checked"}. The warehouse confirms it from the warehouse queue.`);
+  }
+
+  const q=plan.planned_qty==null?plan.so_qty:plan.planned_qty;
+  const ok=confirm(`Create a draft MO in Odoo?\n\n  ${plan.product_name||plan.model||r.model||""}\n`+
+    `  Qty ${q}, scheduled ${plan.planned_date}\n\nIt is created in Draft. Nothing is confirmed automatically.`);
+  if(!ok){ btn.disabled=false; btn.textContent=lbl; return; }
+
+  btn.textContent="Creating in Odoo\u2026";
+  try{
+    const res=await fetch(SUPABASE_URL+"/functions/v1/odoo-sync",{ method:"POST",
+      headers:{ Authorization:"Bearer "+(await fnToken()), "Content-Type":"application/json" },
+      // same shape planning sends, so both screens hit one contract
+      body:JSON.stringify({ create_mo:{ plan_id:r.plan_id, force:false } }) });
+    const j=await res.json().catch(()=>({}));
+    if(!res.ok||j.error) throw Object.assign(new Error(j.error||("HTTP "+res.status)),{exists:j.exists});
+    if(!j.mo) throw new Error("Odoo replied without an MO number.");
+    await stampMO(btn, lbl, j.mo, j.mo_id, `Draft MO ${j.mo} created in Odoo.`);
+  }catch(e){
+    btn.disabled=false; btn.textContent=lbl;
+    // an MO Odoo already holds but the plan never recorded: say which it is
+    // rather than reporting it as a plain failure
+    banner(e.exists
+      ? `Odoo already has an MO for this plan (${esc(String(e.exists))}). Put it on the plan from the planning board, then press this again to link it.`
+      : "The MO was not created: "+String(e.message||e));
+  }
+}
 const TAGMAP = { "Customer Complaint":{l:"Complaint",c:"#c0392b"}, "Customer Return":{l:"Return",c:"#8e44ad"}, "Quality Issue":{l:"Quality",c:"#c9820b"} };
 function tagsHTML(openTypes){
   if(!openTypes||!openTypes.length) return "";
@@ -906,6 +998,7 @@ async function route(){
   if(h==="#/staff" && may("people","view")){ renderStaff(); return; }
   if(h==="#/emails" && may("admin","view")){ renderEmails(); return; }
   if(h==="#/report" && may("records","view")){ renderReport(); return; }
+  if(h==="#/tags" && may("records","view")){ renderTags(); return; }
   if(h==="#/bom" && may("engineering","edit")){ renderBomEditor(); return; }
   if(h==="#/history"){ renderHistory(); return; }
   if(h==="#/feedback"){ renderFeedback(); return; }
@@ -949,6 +1042,7 @@ function shell(inner){
       <a id="navHist" class="brand-home">History</a>
       <a id="navFb" class="brand-home" title="Report an issue or request a feature">Feedback</a>
       ${may("records","view")?'<a id="navReport" class="brand-home" title="What was produced each day, and who was in">Production</a>':''}
+      ${may("records","view")?'<a id="navTags" class="brand-home" title="Print QR stickers before the order reaches the line">QR tags</a>':''}
       ${may("people","view")?'<a id="navStaff" class="brand-home" title="Workers, foremen and production stages">People</a>':''}
       ${may("admin","view")?'<a id="adminBtn" class="brand-home">Admin</a>':''}
       <a class="brand-home" id="themeBtn" title="Light / dark">${document.documentElement.dataset.theme==="dark"?"\u2600":"\u263E"}</a>
@@ -969,6 +1063,7 @@ function wireShell(){
   const ns=document.getElementById("navStaff"); if(ns) ns.onclick=e=>{ e.preventDefault(); renderStaff(); };
   const nh=document.getElementById("navHist"); if(nh) nh.onclick=e=>{ e.preventDefault(); renderHistory(); };
   const nr=document.getElementById("navReport"); if(nr) nr.onclick=e=>{ e.preventDefault(); renderReport(); };
+  const nt=document.getElementById("navTags"); if(nt) nt.onclick=e=>{ e.preventDefault(); renderTags(); };
   const nf=document.getElementById("navFb");   if(nf) nf.onclick=e=>{ e.preventDefault(); renderFeedback(); };
   updateQueueBadge();
 }
@@ -1552,6 +1647,8 @@ async function renderHome(){
       <select id="f-year" style="max-width:110px"><option value="">All years</option>${years.map(y=>`<option value="${y}">${y}</option>`).join("")}</select>
       <select id="f-week" style="max-width:180px"><option value="">Add a week\u2026</option>${(()=>{let o="";const now=new Date();for(let i=-30;i<=35;i++){const d=new Date(now);d.setDate(now.getDate()+i*7);const w=wkStr(d.toISOString().slice(0,10));const mon=wkMon(w);const a=new Date(mon+"T00:00:00Z");const f=a.toLocaleDateString("en",{day:"numeric",month:"short",timeZone:"UTC"});o+=`<option value="${w}">${w} (${f})</option>`;}return o;})()}</select>
       <input type="date" id="f-day" style="max-width:165px" title="One day. Choosing a day clears the weeks.">
+      <input type="date" id="f-from" style="max-width:160px" title="Range start. Setting a range clears the weeks and the day.">
+      <input type="date" id="f-to" style="max-width:160px" title="Range end, included.">
       <select id="f-tag" style="max-width:190px">
         <option value="">Any issue status</option>
         <option value="any">Has any open issue</option>
@@ -1616,22 +1713,35 @@ async function renderHome(){
     const w=e.target.value; e.target.value="";
     if(!w || listFilter.weeks.includes(w)) return;
     listFilter.weeks=[...listFilter.weeks,w].sort();
-    listFilter.day="";                 // a day and a set of weeks would contradict each other
-    const dEl=document.getElementById("f-day"); if(dEl) dEl.value="";
+    // a day, a range and a set of weeks would contradict each other
+    listFilter.day=""; listFilter.from=""; listFilter.to="";
+    ["f-day","f-from","f-to"].forEach(id=>{const x=document.getElementById(id); if(x) x.value="";});
     reloadWithFilter();
   };
   document.getElementById("f-day").onchange=e=>{
     listFilter.day=e.target.value||"";
-    if(listFilter.day) listFilter.weeks=[];
+    if(listFilter.day){ listFilter.weeks=[]; listFilter.from=""; listFilter.to="";
+      ["f-from","f-to"].forEach(id=>{const x=document.getElementById(id); if(x) x.value="";}); }
     reloadWithFilter();
   };
+  const onRange=()=>{
+    listFilter.from=document.getElementById("f-from").value||"";
+    listFilter.to  =document.getElementById("f-to").value||"";
+    if(listFilter.from||listFilter.to){
+      listFilter.weeks=[]; listFilter.day="";
+      const d=document.getElementById("f-day"); if(d) d.value="";
+    }
+    reloadWithFilter();
+  };
+  document.getElementById("f-from").onchange=onRange;
+  document.getElementById("f-to").onchange=onRange;
   document.getElementById("f-tag").onchange=applyFil;
   document.getElementById("f-kind").onchange=applyFil;
   document.getElementById("f-status").onchange=applyFil;
   document.getElementById("f-qr").onchange=applyFil;
   document.getElementById("f-sort").onchange=applyFil;
-  document.getElementById("f-month").value=listFilter.month; document.getElementById("f-year").value=listFilter.year; document.getElementById("f-day").value=listFilter.day||""; paintWeekChips(); document.getElementById("f-tag").value=listFilter.tag||""; document.getElementById("f-kind").value=listFilter.kind||""; document.getElementById("f-status").value=listFilter.status||"open"; document.getElementById("f-qr").value=listFilter.qr||""; document.getElementById("f-sort").value=listFilter.sort||"production_date|desc";
-  document.getElementById("clearFil").onclick=()=>{ listFilter={year:"",month:"",weeks:[],day:"",tag:"",kind:"",status:"open",qr:"",sort:"production_date|desc"}; ["f-month","f-year","f-week","f-day","f-tag","f-kind","f-qr"].forEach(id=>{const el=document.getElementById(id); if(el) el.value="";}); paintWeekChips(); document.getElementById("f-status").value="open"; document.getElementById("f-sort").value="production_date|desc"; loadList((window.__homeSearch?window.__homeSearch.get():"").trim()); };
+  document.getElementById("f-month").value=listFilter.month; document.getElementById("f-year").value=listFilter.year; document.getElementById("f-day").value=listFilter.day||""; document.getElementById("f-from").value=listFilter.from||""; document.getElementById("f-to").value=listFilter.to||""; paintWeekChips(); document.getElementById("f-tag").value=listFilter.tag||""; document.getElementById("f-kind").value=listFilter.kind||""; document.getElementById("f-status").value=listFilter.status||"open"; document.getElementById("f-qr").value=listFilter.qr||""; document.getElementById("f-sort").value=listFilter.sort||"production_date|desc";
+  document.getElementById("clearFil").onclick=()=>{ listFilter={year:"",month:"",weeks:[],day:"",from:"",to:"",tag:"",kind:"",status:"open",qr:"",sort:"production_date|desc"}; ["f-month","f-year","f-week","f-day","f-from","f-to","f-tag","f-kind","f-qr"].forEach(id=>{const el=document.getElementById(id); if(el) el.value="";}); paintWeekChips(); document.getElementById("f-status").value="open"; document.getElementById("f-sort").value="production_date|desc"; loadList((window.__homeSearch?window.__homeSearch.get():"").trim()); };
   document.getElementById("exportBtn").onclick=openExport;
   loadList("");
 }
@@ -1648,7 +1758,7 @@ function monthRange(year,month){
   return null;
 }
 
-let listFilter={year:"",month:"",weeks:[],day:"",tag:"",kind:"",sort:"production_date|desc"};
+let listFilter={year:"",month:"",weeks:[],day:"",from:"",to:"",tag:"",kind:"",sort:"production_date|desc"};
 let LAST_LIST=[]; const QRSEL=new Set(); let LPAGE=30;
 
 /* ---------------- moving between records ----------------
@@ -1711,9 +1821,13 @@ async function loadList(q){
   // Load more count would describe rows that are not on screen.
   let ranges=[];
   const mr=monthRange(listFilter.year,listFilter.month);
-  if(listFilter.day){
-    const nxt=new Date(listFilter.day+"T00:00:00Z"); nxt.setUTCDate(nxt.getUTCDate()+1);
-    ranges=[[listFilter.day, nxt.toISOString().slice(0,10)]];
+  const plusDay=d=>{ const x=new Date(d+"T00:00:00Z"); x.setUTCDate(x.getUTCDate()+1); return x.toISOString().slice(0,10); };
+  // a from and to range wins over everything, because it is the most specific
+  // thing somebody can have asked for. The end date is included.
+  if(listFilter.from || listFilter.to){
+    ranges=[[listFilter.from||"1900-01-01", listFilter.to?plusDay(listFilter.to):"2999-01-01"]];
+  } else if(listFilter.day){
+    ranges=[[listFilter.day, plusDay(listFilter.day)]];
   } else if(listFilter.weeks && listFilter.weeks.length){
     ranges=listFilter.weeks.map(w=>{
       const mon=wkMon(w); if(!mon) return null;
@@ -1769,7 +1883,7 @@ async function loadList(q){
     else if(withStatus==="completed") qq=qq.eq("status","Completed");
     return qq;
   };
-  const query=mk("id,serial,production_date,so_number,model,customer,customer_reference,light_type,status,record_kind,planned_qty,needs_fabrication,fabrication_stage,mo_number,odoo_mo_id,qr_applied,qr_not_required",null,stF==="all"?null:stF)
+  const query=mk("id,serial,production_date,so_number,model,customer,customer_reference,light_type,status,record_kind,planned_qty,needs_fabrication,fabrication_stage,mo_number,odoo_mo_id,mo_created,qr_applied,qr_not_required",null,stF==="all"?null:stF)
     .order(scol,{ascending:sdir==="asc", nullsFirst:false}).range(0,LPAGE-1);
   const [{ data, error }, totRes, compRes]=await Promise.all([
     query,
@@ -1779,6 +1893,21 @@ async function loadList(q){
   const totAll=totRes?.count??0, totComp=compRes?.count??0, totOpen=Math.max(0,totAll-totComp);
   // how much of each planned quantity has actually been made, for the rows on
   // screen only. One call for the page rather than one per row.
+  // totals for the whole filter, not just the rows on this page. Asked of the
+  // database, because the page only ever holds the first thirty rows.
+  TOTALS=null; TOTERR=null;
+  {
+    const { data:tt, error:terr }=await db.rpc("record_totals",{
+      p_ranges: ranges.length?ranges:null,
+      p_status: stF==="all"?"all":stF,
+      p_kind:   listFilter.kind||null,
+      p_search: (q||"").trim()||null,
+      p_ids:    tagIds||null
+    }).then(r=>r,e=>({data:null,error:e}));
+    if(terr) TOTERR=String(terr.message||terr);
+    else if(tt && tt[0]) TOTALS=tt[0];
+  }
+
   PROG={}; PROGERR=null;
   if(data && data.length){
     const { data:pg, error:perr }=await db.rpc("record_progress",{ p_ids:data.map(r=>r.id) })
@@ -1796,22 +1925,25 @@ async function loadList(q){
     <div class="cnt-div"></div>
     <div class="cnt done"><span class="n">${fmt(totComp)}</span><span class="l">Completed</span></div>
     ${(()=>{
-      // totals for the rows on screen, not for the whole filter, because the
-      // list is paged and a total that counted rows nobody can see would be
-      // a number with no way to check it
-      const planned=(data||[]).reduce((a,r)=>a+(Number(r.planned_qty)||0),0);
-      const made=(data||[]).reduce((a,r)=>a+(PROG[r.id]?PROG[r.id].made:0),0);
-      const known=(data||[]).filter(r=>PROG[r.id]).length;
-      if(!planned && !made) return "";
+      if(!TOTALS) return "";
+      const ord=Number(TOTALS.order_qty||0), pl=Number(TOTALS.planned_qty||0), md=Number(TOTALS.produced_qty||0);
+      if(!ord && !pl && !md) return "";
       return `<div class="cnt-div"></div>
-        <div class="cnt"><span class="n">${fmt(planned)}</span><span class="l">Planned pcs${data.length<totAll?" on this page":""}</span></div>
+        <div class="cnt" title="What the customer ordered, from the sales order. Counted once per order, however many records it was split into.">
+          <span class="n">${fmt(ord)}</span><span class="l">Order qty</span></div>
         <div class="cnt-div"></div>
-        <div class="cnt" title="From worker entries at the final assembly stage">
-          <span class="n" style="color:var(--orange)">${fmt(made)}</span>
-          <span class="l">Produced pcs${known<data.length?` (${known} of ${data.length} rows)`:""}</span></div>`;
+        <div class="cnt" title="What production was asked to make, added up across the records in this filter.">
+          <span class="n">${fmt(pl)}</span><span class="l">Planned qty</span></div>
+        <div class="cnt-div"></div>
+        <div class="cnt" title="From worker entries at the final assembly stage, for the records in this filter.">
+          <span class="n" style="color:var(--orange)">${fmt(md)}</span>
+          <span class="l">Produced (worker entries)</span></div>`;
     })()}
     ${stF!=="all"?`<span class="cnt-note">showing ${stF==="open"?"open":"completed"} only</span>`:""}
-    ${PROGERR?`<span class="cnt-note" style="color:var(--hold)">Produced quantities unavailable: ${esc(PROGERR)}</span>`:""}
+    ${TOTERR?`<span class="cnt-note" style="color:var(--hold)">Totals unavailable: ${esc(TOTERR)}</span>`
+       :(TOTALS&&Number(TOTALS.records||0)>Number(TOTALS.with_entries||0)
+         ?`<span class="cnt-note">${fmt(Number(TOTALS.records)-Number(TOTALS.with_entries))} of ${fmt(TOTALS.records)} records have nothing logged yet</span>`:"")}
+    ${PROGERR?`<span class="cnt-note" style="color:var(--hold)">Row quantities unavailable: ${esc(PROGERR)}</span>`:""}
   </div>`;
   if(error){
     if(isJwtErr(error)&&await recoverSession()) return loadList(q);
@@ -1834,7 +1966,8 @@ async function loadList(q){
   list.innerHTML=countBar+data.map(r=>`${weekGroup?(w=>{const h=w&&w!==lastWeek?`<div class="wk-head">${w}</div>`:""; lastWeek=w; return h;})(isoW(r.production_date)):""}<div class="rec" data-id="${r.id}">
       <input type="checkbox" class="qr-sel" data-qr="${r.id}" title="Select for QR printing" onclick="event.stopPropagation()">
       <div>
-        <div class="sn">${esc(r.serial||"(no serial)")} ${r.record_kind&&r.record_kind!=="Production"?`<span class="badge-sample" style="background:${kindColour(r.record_kind)}">${esc(r.record_kind.toUpperCase())}</span>`:""} ${r.needs_fabrication?`<span class="badge-sample" style="background:#3457b2" title="${esc(r.fabrication_stage||"Not started")}">FAB${r.fabrication_stage==="Fabrication Complete"?" \u2713":""}</span>`:""} ${r.mo_number?moLink(r,`\u2699 ${esc(r.mo_number)}`,"mobadge"):""} ${qrListBadge(r)} ${tagsHTML(flags[r.id])}</div>
+        <div class="sn">${esc(r.serial||"(no serial)")} ${r.record_kind&&r.record_kind!=="Production"?`<span class="badge-sample" style="background:${kindColour(r.record_kind)}">${esc(r.record_kind.toUpperCase())}</span>`:""} ${r.needs_fabrication?`<span class="badge-sample" style="background:#3457b2" title="${esc(r.fabrication_stage||"Not started")}">FAB${r.fabrication_stage==="Fabrication Complete"?" \u2713":""}</span>`:""} ${r.mo_number?moLink(r,`\u2699 ${esc(r.mo_number)}`,"mobadge"):""}${
+   r.mo_created?'<span class="badge-sample" style="background:#2e7d32" title="Manufacturing order created in Odoo">MO \u2713</span>':""} ${qrListBadge(r)} ${tagsHTML(flags[r.id])}</div>
         <div class="meta">${esc(r.model||"")}${r.light_type?" &middot; "+esc(r.light_type):""} &middot; SO ${esc(r.so_number||"-")}${r.customer?" &middot; "+esc(r.customer):""}${r.customer_reference?" &middot; "+esc(r.customer_reference):""}</div>
         ${qtyLine(r)}
       </div>
@@ -1855,9 +1988,20 @@ async function loadList(q){
     cb.onchange=()=>{ if(cb.checked) QRSEL.add(cb.dataset.qr); else QRSEL.delete(cb.dataset.qr); updPrint(); };
   });
   updPrint();
-  if(pbtn) pbtn.onclick=()=>{
-    const recs=[...QRSEL].map(id=>LAST_LIST.find(r=>r.id===id)||{id});
-    const m=modal(`Print ${QRSEL.size} QR tag${QRSEL.size==1?"":"s"}`, `
+  if(pbtn) pbtn.onclick=()=>printTagsModal(
+    [...QRSEL].map(id=>LAST_LIST.find(r=>r.id===id)||{id}));
+}
+
+/* Printing a tag is one thing, wherever it is printed from. This used to live
+   inside the records list, which meant a tag printed anywhere else would have
+   been a second implementation of the same sticker, free to drift from the one
+   the team already sticks on cartons. It takes anything carrying a serial,
+   model, SO, quantity and kind, so a plan with a reserved serial prints
+   exactly the sticker its record will have. */
+function printTagsModal(items, heading){
+  const recs=(items||[]).filter(Boolean);
+  if(!recs.length) return;
+    const m=modal(`Print ${recs.length} QR tag${recs.length==1?"":"s"}`, `
       <p class="hint" style="margin-top:0">Choose the output format.</p>
       <div style="display:flex;flex-direction:column;gap:10px">
         <button class="btn primary" id="pr-sheet">Paper sheet (A4, browser print)</button>
@@ -1874,7 +2018,6 @@ async function loadList(q){
     m.el.querySelector("#pr-sheet").onclick=()=>{ m.close(); printSheet(recs); };
     m.el.querySelector("#pr-zebra").onclick=()=>{
       const size=m.el.querySelector("#pr-size").value; m.close(); zplExport(recs, size); };
-  };
   function printSheet(recs){
     const missing=recs.filter(r=>!r.serial);
     const tags=recs.filter(r=>r.serial).map(r=>{
@@ -2138,7 +2281,18 @@ function renderEditor(rec){
         <div class="field"><label>Production date *</label><input id="f-date" type="date" value="${esc(r.production_date||"")}"></div>
         <div class="field"><label>Status</label><select id="f-status">${opt(STATUSES,r.status||"Open")}</select></div>
         <div class="field"><label>Sales order (SO) *</label><input id="f-so" value="${esc(r.so_number||"")}" placeholder="S00311"></div>
-        <div class="field"><label>MO number</label><input id="f-mo" value="${esc(r.mo_number||"")}"></div>
+        <div class="field"><label>MO number</label><input id="f-mo" value="${esc(r.mo_number||"")}">
+          <span class="hint">Reference only. It shows on the card as a plain badge.</span></div>
+        <div class="field"><label>Odoo MO link</label>
+          <input id="f-moid" value="${esc(r.odoo_mo_id==null?"":String(r.odoo_mo_id))}" placeholder="Odoo id, or paste the MO URL">
+          <span class="hint">Only this makes the badge clickable. Leave it empty and the MO number is still shown, just not linked.</span></div>
+        <div class="field"><label>Manufacturing order</label>
+          <label class="radio" style="margin-top:8px"><input type="checkbox" id="f-mocreated" ${r.mo_created?"checked":""}>
+            MO created in Odoo</label>
+          <span class="hint">${r.mo_created&&r.mo_created_at
+            ? `Ticked by ${esc(r.mo_created_by||"someone")} on ${esc(String(r.mo_created_at).slice(0,10))}.`
+            : "Tick once the manufacturing order actually exists in Odoo."}</span>
+          ${isNew?"":`<div id="moAct" style="margin-top:8px">${moActBtn(r)}</div>`}</div>
         <div class="field full"><label>Model</label>
           <div style="display:flex;gap:6px"><input id="f-model" value="${esc(r.model||"")}" placeholder="WP-44W-4000K" style="flex:1;min-width:0">
           <button class="btn ghost sm" id="f-ai" type="button" title="Read the customer reference and suggest the model" style="flex:none">AI</button></div></div>
@@ -2288,6 +2442,8 @@ function renderEditor(rec){
     fai.disabled=false; fai.textContent="AI";
   };
   document.getElementById("save").onclick=saveRecord;
+  const moMk=document.getElementById("f-mo-make");
+  if(moMk) moMk.onclick=()=>consoleCreateMO(moMk);
   const rp=document.getElementById("retPlan");
   if(rp) rp.onclick=()=>{
     if(!may("records","edit")){ banner("Your role cannot return records."); return; }
@@ -2632,21 +2788,28 @@ function paintWeekChips(){
   const box=document.getElementById("weekChips");
   if(!box) return;
   const ws=listFilter.weeks||[];
-  if(!ws.length && !listFilter.day){ box.innerHTML=""; return; }
+  const rangeOn=listFilter.from||listFilter.to;
+  if(!ws.length && !listFilter.day && !rangeOn){ box.innerHTML=""; return; }
   box.innerHTML=
     (listFilter.day?`<span class="wchip" data-day="1">${esc(listFilter.day)}
        <button type="button" data-rmday="1" title="Clear the day">&times;</button></span>`:"")
+    + (rangeOn?`<span class="wchip" data-day="1">${esc(listFilter.from||"any")} to ${esc(listFilter.to||"any")}
+       <button type="button" data-rmrange="1" title="Clear the range">&times;</button></span>`:"")
     + ws.map(w=>`<span class="wchip">${esc(w)}
        <button type="button" data-rmweek="${esc(w)}" title="Remove this week">&times;</button></span>`).join("")
     + (ws.length>1?`<span class="wchip-n">${ws.length} weeks</span>`:"")
-    + ((ws.length||listFilter.day)?`<button type="button" class="wchip-clear" id="wchipClear">Clear period</button>`:"");
+    + `<button type="button" class="wchip-clear" id="wchipClear">Clear period</button>`;
   box.querySelectorAll("[data-rmweek]").forEach(b=>b.onclick=()=>{
     listFilter.weeks=listFilter.weeks.filter(x=>x!==b.dataset.rmweek); reloadWithFilter(); });
   const rd=box.querySelector("[data-rmday]");
   if(rd) rd.onclick=()=>{ listFilter.day=""; const e=document.getElementById("f-day"); if(e) e.value=""; reloadWithFilter(); };
+  const rr=box.querySelector("[data-rmrange]");
+  if(rr) rr.onclick=()=>{ listFilter.from=""; listFilter.to="";
+    ["f-from","f-to"].forEach(id=>{const x=document.getElementById(id); if(x) x.value="";}); reloadWithFilter(); };
   const cl=document.getElementById("wchipClear");
-  if(cl) cl.onclick=()=>{ listFilter.weeks=[]; listFilter.day="";
-    const e=document.getElementById("f-day"); if(e) e.value=""; reloadWithFilter(); };
+  if(cl) cl.onclick=()=>{ listFilter.weeks=[]; listFilter.day=""; listFilter.from=""; listFilter.to="";
+    ["f-day","f-from","f-to"].forEach(id=>{const x=document.getElementById(id); if(x) x.value="";});
+    reloadWithFilter(); };
 }
 
 function reloadWithFilter(){
@@ -2690,7 +2853,7 @@ function paintRecQty(entries){
    Produced is what the final assembly stage logged, so it is the same number
    the report and the dashboard show. A record with no entries yet reads as
    nothing made rather than as complete, which is the honest state. */
-let PROG={}, PROGERR=null;
+let PROG={}, PROGERR=null, TOTALS=null, TOTERR=null;
 
 function qtyLine(r){
   const planned=r.planned_qty==null?null:Number(r.planned_qty);
@@ -2727,6 +2890,156 @@ function isoWeek(s){
 }
 const hhmm = m => { const v=Math.round(Number(m)||0); return `${Math.floor(v/60)}h ${String(v%60).padStart(2,"0")}m`; };
 const nfm  = x => Number(x||0).toLocaleString("en-US");
+
+/* ---------------- QR tags, printed before the line sees the order ----------
+   The sticker used to be printable only once a plan had been accepted and a
+   production record existed, which is the moment the order reaches the line.
+   By then printing and sticking is in the way of the work.
+   A serial is reserved when the plan is pushed to the warehouse, so the tag
+   can be printed and stuck while material is being issued and the carton
+   arrives at the line already tagged. It is the same sticker, printed from the
+   same code, with the same serial the record will carry. */
+let TAGROWS=[], TAGSEL=new Set(), TAGQ="";
+const TAGSTATUSES=["Warehouse","Pushed"];
+
+async function renderTags(){
+  setHash("#/tags");
+  document.body.classList.add("wide");
+  root.innerHTML=shell(`
+    <button class="btn link" id="back">&larr; All records</button>
+    <h1>QR tags</h1>
+    <p class="sub">Print the stickers before the order reaches the line. A serial is reserved when the plan is pushed to the warehouse, so the tag printed here is the one the record will carry.</p>
+    <div class="banner" id="banner"></div>
+    <div class="toolbar">
+      <input id="tagSearch" placeholder="Filter by SO, product, customer or serial" style="min-width:260px">
+      <button class="btn ghost" id="tagRefresh">Refresh</button>
+      <span style="border-left:1px solid var(--line);height:24px"></span>
+      <button class="btn primary" id="tagPrint" disabled>Print QR tags (0)</button>
+      ${may("planning","edit")?`<button class="btn ghost" id="tagReserve" disabled title="For plans pushed before serials were being reserved">Reserve serials (0)</button>`:""}
+    </div>
+    <div class="card"><div id="tagBody"><div class="spinner"></div></div></div>`);
+  wireShell();
+  document.getElementById("back").onclick=renderHome;
+  document.getElementById("tagRefresh").onclick=()=>loadTags();
+  const se=document.getElementById("tagSearch");
+  se.value=TAGQ;
+  se.onkeydown=e=>{ if(e.key==="Enter"){ TAGQ=se.value.trim(); drawTags(); } };
+  se.oninput=()=>{ TAGQ=se.value.trim(); drawTags(); };
+  await loadTags();
+}
+
+async function loadTags(){
+  const body=document.getElementById("tagBody"); if(!body) return;
+  body.innerHTML=`<div class="spinner"></div>`;
+  TAGSEL=new Set();
+  const { data, error }=await db.from("planned_records")
+    .select("id,odoo_so,sap_so,product_name,model,customer,c_ref,so_qty,planned_qty,planned_date,plan_status,record_kind,reserved_serial")
+    .in("plan_status",TAGSTATUSES)
+    .order("planned_date",{ascending:true}).limit(2000);
+  if(error){
+    // the column arrives with batch63; until then say so rather than showing
+    // an empty screen that looks like there is nothing to print
+    TAGROWS=[];
+    body.innerHTML=`<div class="empty">${/reserved_serial/.test(error.message||"")
+      ? "This screen needs batch63.sql, which has not been run yet. It adds the reserved serial to plans."
+      : "Could not load the plans: "+esc(error.message)}</div>`;
+    return;
+  }
+  TAGROWS=data||[];
+  drawTags();
+}
+
+/* A plan prints as the record it will become, so the sticker is identical to
+   the one printed from the console today. */
+const tagItem = p => ({
+  id:p.id, serial:p.reserved_serial, model:p.model||p.product_name||"",
+  so_number:p.odoo_so||p.sap_so||"", customer:p.customer||"",
+  planned_qty:p.planned_qty==null?p.so_qty:p.planned_qty,
+  record_kind:p.record_kind||"Production"
+});
+
+function drawTags(){
+  const body=document.getElementById("tagBody"); if(!body) return;
+  const q=TAGQ.toLowerCase();
+  const rows=TAGROWS.filter(p=>!q||[p.odoo_so,p.sap_so,p.product_name,p.model,p.customer,p.c_ref,p.reserved_serial]
+    .some(v=>String(v||"").toLowerCase().includes(q)));
+  const noSerial=rows.filter(p=>!p.reserved_serial).length;
+  if(!rows.length){
+    body.innerHTML=`<div class="empty">${TAGROWS.length
+      ? "Nothing matches that filter."
+      : "No plans in the warehouse queue or the assembly queue. Tags appear here once planning pushes a plan to the warehouse."}</div>`;
+    paintTagBtns(); return;
+  }
+  body.innerHTML=`
+    ${noSerial?`<div class="banner show warn" style="margin-bottom:10px">${noSerial} of these ${noSerial===1?"has":"have"} no serial reserved yet, so ${noSerial===1?"it":"they"} cannot be printed. Plans pushed from now on reserve one automatically.</div>`:""}
+    <div class="tbl-wrap"><table><thead><tr>
+      <th style="width:30px"><input type="checkbox" id="tagAll" title="Select every row shown"></th>
+      <th style="min-width:150px">Serial</th><th style="min-width:110px">SO</th>
+      <th>Product</th><th style="min-width:140px">C.Ref</th>
+      <th style="width:70px">Qty</th><th style="width:110px">Week</th><th style="width:110px">Status</th>
+    </tr></thead><tbody>${rows.map(p=>`
+      <tr>
+        <td><input type="checkbox" class="tagSel" data-id="${p.id}" ${TAGSEL.has(p.id)?"checked":""}></td>
+        <td>${p.reserved_serial
+              ? `<b>${esc(p.reserved_serial)}</b>`
+              : '<span class="chip" data-tone="warn">not reserved</span>'}</td>
+        <td><b>${esc(p.odoo_so||p.sap_so||"")}</b></td>
+        <td>${esc(p.product_name||p.model||"")}<div class="meta">${esc(p.customer||"")}</div></td>
+        <td>${esc(p.c_ref||"")}</td>
+        <td>${esc(String(p.planned_qty==null?(p.so_qty==null?"":p.so_qty):p.planned_qty))}</td>
+        <td>${esc(p.planned_date||"")}</td>
+        <td><span class="chip" data-tone="${p.plan_status==="Pushed"?"info":"warn"}">${esc(p.plan_status)}</span></td>
+      </tr>`).join("")}</tbody></table></div>
+    <p class="sub" style="margin:10px 0 0">Showing ${rows.length} of ${TAGROWS.length} plan${TAGROWS.length===1?"":"s"} waiting to reach the line.</p>`;
+
+  const all=document.getElementById("tagAll");
+  const boxes=[...body.querySelectorAll(".tagSel")];
+  boxes.forEach(cb=>cb.onchange=()=>{
+    if(cb.checked) TAGSEL.add(cb.dataset.id); else TAGSEL.delete(cb.dataset.id);
+    paintTagBtns();
+  });
+  if(all) all.onchange=()=>{
+    boxes.forEach(cb=>{ cb.checked=all.checked;
+      if(all.checked) TAGSEL.add(cb.dataset.id); else TAGSEL.delete(cb.dataset.id); });
+    paintTagBtns();
+  };
+  paintTagBtns();
+}
+
+function paintTagBtns(){
+  const sel=TAGROWS.filter(p=>TAGSEL.has(p.id));
+  const withS=sel.filter(p=>p.reserved_serial);
+  const without=sel.filter(p=>!p.reserved_serial);
+  const pb=document.getElementById("tagPrint");
+  if(pb){
+    pb.disabled=!withS.length;
+    pb.textContent=`Print QR tags (${withS.length})`;
+    pb.title=without.length
+      ? `${without.length} of the ${sel.length} selected have no serial reserved and will be left out`
+      : "Opens the same print sheet the console uses";
+    pb.onclick=()=>printTagsModal(withS.map(tagItem),
+      `Print ${withS.length} QR tag${withS.length===1?"":"s"}`);
+  }
+  const rb=document.getElementById("tagReserve");
+  if(rb){
+    rb.disabled=!without.length;
+    rb.textContent=`Reserve serials (${without.length})`;
+    rb.onclick=async()=>{
+      rb.disabled=true;
+      let ok=0; const errs=[];
+      for(let i=0;i<without.length;i++){
+        rb.textContent=`Reserving ${i+1}/${without.length}\u2026`;
+        const { error }=await db.rpc("reserve_plan_serial",{ p_id:without[i].id });
+        if(error) errs.push(/could not find the function/i.test(error.message||"")
+          ? "batch63.sql has not been run yet" : error.message);
+        else ok++;
+      }
+      if(errs.length) banner(`Reserved ${ok}. Failed: ${[...new Set(errs)].join(" | ")}`);
+      else banner(`Reserved ${ok} serial${ok===1?"":"s"}.`,true);
+      await loadTags();
+    };
+  }
+}
 
 async function renderReport(){
   setHash("#/report");
@@ -3107,6 +3420,51 @@ async function drawEmailPeople(){
   });
 }
 
+/* Asks the mail function who it would write to, and sends nothing. Every
+   lookup runs for real: the sale order is read out of Odoo, the salesperson
+   and the followers are resolved, the copy list is applied, the photos are
+   found. Only the send is skipped.
+   This exists because "so and so is not receiving these" is otherwise a
+   guessing game played against live data nobody can see. The answer is almost
+   always one of: the address in Odoo is not the address they read mail at, the
+   salesperson on that order is somebody else, or they were never on the list
+   at all. All three are visible here in one press. */
+async function whoGetsThis(id, btn){
+  const lbl=btn?btn.textContent:"";
+  if(btn){ btn.disabled=true; btn.textContent="Asking\u2026"; }
+  let j=null, err="";
+  try{
+    const res=await fetch(SUPABASE_URL+"/functions/v1/fg-notify",{ method:"POST",
+      headers:{ Authorization:"Bearer "+(await fnToken()), "Content-Type":"application/json" },
+      body:JSON.stringify({ record_id:id, dry_run:true }) });
+    j=await res.json().catch(()=>null);
+    if(!res.ok) err=(j&&j.error)||("HTTP "+res.status);
+  }catch(e){ err=String(e.message||e); }
+  if(btn){ btn.disabled=false; btn.textContent=lbl; }
+
+  if(err||!j){
+    return modal("Who gets this", `<p>The mail function could not answer.</p>
+      <div class="banner show err">${esc(err||"no reply")}</div>
+      <p class="sub">If it mentions a sale order id, that record is not linked to Odoo. If it mentions a secret, the function is missing one.</p>`);
+  }
+  if(j.skipped){
+    return modal("Who gets this", `<p>Nothing would be sent.</p>
+      <div class="banner show warn">${esc(j.skipped)}</div>`);
+  }
+  const lst=(xs,none)=>(xs&&xs.length)
+    ? `<ul style="margin:4px 0 0;padding-left:18px">${xs.map(e=>`<li><code>${esc(e)}</code></li>`).join("")}</ul>`
+    : `<div class="meta">${esc(none)}</div>`;
+  modal("Who gets this", `
+    ${j.orderName?`<p class="sub" style="margin-top:0">Sale order <b>${esc(j.orderName)}</b> in Odoo.</p>`:""}
+    ${j.note?`<div class="banner show warn">${esc(j.note)}</div>`:""}
+    <div class="field"><label>To</label>${lst(j.to,"nobody")}</div>
+    <div class="field"><label>Copy</label>${lst(j.cc,"nobody")}</div>
+    ${j.bcc&&j.bcc.length?`<div class="field"><label>Blind copy</label>${lst(j.bcc,"")}</div>`:""}
+    ${j.missing&&j.missing.length?`<div class="field"><label>Photos not found</label>${lst(j.missing,"")}</div>`:""}
+    <p class="sub">These are the addresses Odoo holds, lower cased. If somebody reads their mail at a different address from the one here, that is the whole problem, and it is fixed in Odoo or by adding them to the copy list on the next tab.</p>
+    <p class="sub">Nothing was sent.</p>`);
+}
+
 async function drawEmails(){
   const body=document.getElementById("emBody");
   const canAct=may("records","edit");
@@ -3171,6 +3529,7 @@ async function drawEmails(){
         : `<span class="chip" data-tone="info">waiting</span>`}</td>
     <td style="white-space:nowrap">
       <button class="btn ghost sm" data-open="${esc(r.id)}">Open</button>
+      <button class="btn ghost sm" data-who="${esc(r.id)}" title="Resolve the recipients from Odoo without sending anything">Who gets this</button>
       ${canAct?`<button class="btn ghost sm" data-again="${esc(r.id)}" data-sent="${r.fg_notified_at?"1":"0"}"
         ${r.fg_notified_at?'title="Sends it a second time"':""}>${r.fg_notified_at?"Resend":"Send now"}</button>`:""}
     </td>
@@ -3219,6 +3578,7 @@ async function drawEmails(){
       ${sent.length>=100?`<div class="pad" style="color:var(--muted)">Showing the 100 most recent.</div>`:""}</div>`;
 
   body.querySelectorAll("[data-open]").forEach(b=>b.onclick=()=>openRecord(b.dataset.open));
+  body.querySelectorAll("[data-who]").forEach(b=>b.onclick=()=>whoGetsThis(b.dataset.who, b));
 
   body.querySelectorAll("[data-again]").forEach(b=>b.onclick=async()=>{
     if(b.dataset.sent==="1" &&
@@ -3383,7 +3743,7 @@ function applyGating(){
   const lock=(ids,allowed)=>{ if(allowed) return;
     ids.forEach(id=>{ const el=document.getElementById(id); if(el){ el.disabled=true; el.style.background="#f2f3f8"; } }); };
   // record fields
-  lock(["f-date","f-status","f-so","f-mo","f-model","f-customer","f-cref","f-light","f-ovn","f-ovid",
+  lock(["f-date","f-status","f-so","f-mo","f-moid","f-mocreated","f-model","f-customer","f-cref","f-light","f-ovn","f-ovid",
         "f-qty","f-voltage","f-line","f-foreman","f-qc","save","addLight"], may("records","edit"));
   if(!may("records","edit")) document.querySelectorAll('input[name="kind"]').forEach(el=>el.disabled=true);
   // engineering
@@ -3419,7 +3779,7 @@ async function renderBomEditor(){
     <div class="toolbar">
       <div class="tabs" id="bomTabs">
         <button data-src="plans" class="${BOMSRC==="plans"?"on":""}">Planning drafts</button>
-        <button data-src="rejected" class="${BOMSRC==="rejected"?"on":""}">Returned to engineering</button>
+        <button data-src="rejected" class="${BOMSRC==="rejected"?"on":""}" title="Plans the warehouse returned for a BOM fix, and plans planning rescheduled after assembly sent them back">For engineering</button>
         <button data-src="records" class="${BOMSRC==="records"?"on":""}">Production records</button>
       </div>
       <div class="chipsearch" id="bomSearchBox" style="flex:1;min-width:170px"><input id="bomSearch" placeholder="Filter: type a term, press Enter to tag it"></div>
@@ -3459,6 +3819,11 @@ async function renderBomEditor(){
   // carries plans already at the warehouse or in assembly, and offering a
   // checkbox on those would just collect refusals.
   const PUSHABLE=["Draft","Returned"];
+  /* Engineering's queue is two statuses, not one. The warehouse returns a plan
+     for a BOM fix, and planning reschedules one that assembly sent back. Both
+     end with engineering revising the BOM and sending it to the warehouse, so
+     they belong on one tab with one button. */
+  const ENGQ=["Returned to Engineering","Rescheduled Plan"];
   const canPush=BOMSRC==="plans" && may("planning","edit");
   let data=[], error=null, truncated=false;
   const B=1000, CAP=30000;
@@ -3468,7 +3833,7 @@ async function renderBomEditor(){
     if(isPlans){
       ({ data:chunk, error }=await db.from("planned_records")
         .select("id,odoo_so,sap_so,product_name,c_ref,so_qty,model,customer,plan_status,planned_date,bom_driver,bom_led,bom_em,bom_housing,bom_remarks,bom_stock_status,bom_driver_qty,bom_led_qty,bom_em_qty,bom_housing_qty,bom_fabricated,bom_fabricated_qty,needs_fabrication,warehouse_reasons,warehouse_note,odoo_state")
-        .in("plan_status", isRejected?["Returned to Engineering"]:["Draft","Returned","Warehouse","Pushed"])
+        .in("plan_status", isRejected?ENGQ:["Draft","Returned","Warehouse","Pushed"])
         .order("created_at",{ascending:false}).order("id",{ascending:true}).range(from,from+B-1));
     } else {
       ({ data:chunk, error }=await db.from("production_records")
@@ -3493,7 +3858,7 @@ async function renderBomEditor(){
   }
   const grid=document.getElementById("bomGrid");
   if(error){ grid.innerHTML=`<div class="empty">Could not load: ${esc(error.message)}</div>`; return; }
-  if(!data.length){ grid.innerHTML=`<div class="empty">${isRejected?"Nothing returned to engineering. Plans the warehouse rejects appear here for BOM correction.":(isPlans?"No plans in Draft, Returned, Warehouse or Pushed.":"No production records yet.")}</div>`; return; }
+  if(!data.length){ grid.innerHTML=`<div class="empty">${isRejected?"Nothing waiting for engineering. Plans the warehouse returns for a BOM fix, and plans planning reschedules after assembly sends them back, both appear here.":(isPlans?"No plans in Draft, Returned, Warehouse or Pushed.":"No production records yet.")}</div>`; return; }
 
   const dirty={};
   // how many matching rows are drawn at once, raised by the Show more button
@@ -3571,7 +3936,7 @@ async function renderBomEditor(){
       if(isPlans){
         res=await db.from("planned_records")
           .select("id,odoo_so,sap_so,product_name,c_ref,so_qty,model,customer,plan_status,planned_date,bom_driver,bom_led,bom_em,bom_housing,bom_remarks,bom_stock_status,bom_driver_qty,bom_led_qty,bom_em_qty,bom_housing_qty,bom_fabricated,bom_fabricated_qty,needs_fabrication,warehouse_reasons,warehouse_note,odoo_state")
-          .in("plan_status", isRejected?["Returned to Engineering"]:["Draft","Returned","Warehouse","Pushed"])
+          .in("plan_status", isRejected?ENGQ:["Draft","Returned","Warehouse","Pushed"])
           .or(or).order("id",{ascending:true}).limit(500);
       } else {
         res=await db.from("production_records")
@@ -3605,7 +3970,7 @@ async function renderBomEditor(){
     rows=capped?rows.slice(0,RENDERN):rows;
     grid.innerHTML=`<div class="tbl-wrap bom-wrap"><table class="bom-table"><thead><tr>
         <th style="width:28px"><input type="checkbox" id="bomAll" title="Select every row shown"></th>
-        ${isPlans?`<th style="min-width:120px">SO</th><th>Product</th><th style="min-width:160px">C.Ref</th><th style="width:64px">DN qty</th><th style="min-width:${isRejected?"190px":"90px"}">${isRejected?"Rejected because":"Status"}</th>`
+        ${isPlans?`<th style="min-width:120px">SO</th><th>Product</th><th style="min-width:160px">C.Ref</th><th style="width:64px">DN qty</th><th style="min-width:${isRejected?"240px":"90px"}">${isRejected?"Why it is here":"Status"}</th>`
                  :`<th style="min-width:150px">Serial</th><th>Model</th><th style="min-width:160px">C.Ref</th><th style="width:90px">SO</th>`}
         ${COLS.map(c=>`<th style="min-width:${isQty(c[0])?"74px":"140px"}">${c[1]}</th>`).join("")}
       </tr></thead><tbody>${
@@ -3617,13 +3982,15 @@ async function renderBomEditor(){
         <td style="width:28px"><input type="checkbox" class="bomSel" data-id="${r.id}"
           ${isRejected?`data-rp="${r.id}"`:""}
           ${isPlans&&!isRejected&&canPush&&PUSHABLE.includes(r.plan_status)
-            ?`data-push="${r.id}" data-date="${esc(r.planned_date||"")}" title="${r.planned_date?"Ready to push":"No planned date yet"}"`:""}></td>
+            ?`data-push="${r.id}" data-date="${esc(r.planned_date||"")}" data-st="${esc(r.plan_status||"")}" title="${r.planned_date?(r.plan_status==="Returned"?"Goes to Rescheduled plan for engineering":"Ready to push"):"No planned date yet"}"`:""}></td>
         ${isPlans?`<td><b>${esc(r.odoo_so||r.sap_so||"")}</b><div class="meta">${esc(r.customer||"")}</div></td>
                    <td>${esc(r.product_name||r.model||"")}</td>
                    <td>${esc(r.c_ref||"")}</td>
                    <td>${r.so_qty==null?"":esc(r.so_qty)}</td>
                    <td>${isRejected
-                     ?`<div style="display:flex;flex-wrap:wrap;gap:3px">${(r.warehouse_reasons||[]).map(x=>`<span class="chip" data-tone="hold" style="font-size:10px">${esc(x)}</span>`).join("")||'<span class="chip" data-tone="hold">Rejected</span>'}</div>${r.warehouse_note?`<div class="meta" style="margin-top:3px">${esc(r.warehouse_note)}</div>`:""}`
+                     ? (r.plan_status==="Rescheduled Plan"
+                        ? `<span class="chip" data-tone="info" style="font-size:10px">Rescheduled by planning</span>${r.warehouse_note?`<div class="meta">${esc(r.warehouse_note)}</div>`:""}`
+                        : `<div style="display:flex;flex-wrap:wrap;gap:3px">${(r.warehouse_reasons||[]).map(x=>`<span class="chip" data-tone="hold" style="font-size:10px">${esc(x)}</span>`).join("")||'<span class="meta">no reason given</span>'}</div>${r.warehouse_note?`<div class="meta">${esc(r.warehouse_note)}</div>`:""}`)
                      :`<span class="chip" data-tone="${r.plan_status==='Pushed'?'info':(r.plan_status==='Warehouse'?'warn':(r.plan_status==='Returned'?'hold':''))}">${esc(r.plan_status)}</span>${r.odoo_state==="cancel"?'<span class="chip" data-tone="hold" style="margin-left:4px">Cancelled</span>':(r.odoo_state==="done"?'<span class="chip" data-tone="ok" style="margin-left:4px">Delivered</span>':"")}`}</td>`
                  :`<td><b>${esc(r.serial||"")}</b><div class="meta">${esc(r.production_date||"")}</div></td>
                    <td>${esc(r.model||"")}</td>
@@ -3888,12 +4255,20 @@ async function renderBomEditor(){
       }
       btn.disabled=true; btn.textContent="Pushing\u2026";
       let ok=0; const errs=[];
+      /* Same rule as the planning board: a plan that came back to planning
+         goes to engineering to have its BOM revised, not straight to the
+         warehouse. A mixed selection does the right thing for each row. */
+      let toWh=0, toEng=0;
       for(const b of ready){
-        const { error }=await db.rpc("push_plan",{ p_id:b.dataset.push });
-        if(error) errs.push(`${nameOf(b)}: ${error.message}`); else ok++;
+        const resched=b.dataset.st==="Returned";
+        const { error }=await db.rpc(resched?"reschedule_plan":"push_plan",{ p_id:b.dataset.push });
+        if(error) errs.push(`${nameOf(b)}: ${error.message}`);
+        else if(resched) toEng++; else toWh++;
       }
-      if(errs.length) banner(`Pushed ${ok} of ${ready.length}. ${errs.slice(0,3).join(" | ")}${errs.length>3?` and ${errs.length-3} more`:""}`);
-      else banner(`Pushed ${ok} plan${ok===1?"":"s"} to the warehouse queue${undated.length?`. ${undated.length} left, with no planned date`:""}.`,true);
+      ok=toWh+toEng;
+      const did=[toWh?`${toWh} to the warehouse queue`:"", toEng?`${toEng} to Rescheduled plan for engineering`:""].filter(Boolean).join(", ");
+      if(errs.length) banner(`Pushed ${ok} of ${ready.length}${did?` (${did})`:""}. ${errs.slice(0,3).join(" | ")}${errs.length>3?` and ${errs.length-3} more`:""}`);
+      else banner(`Pushed ${ok} plan${ok===1?"":"s"}: ${did}${undated.length?`. ${undated.length} left, with no planned date`:""}.`,true);
       renderBomEditor();
     };
   }
@@ -3913,8 +4288,10 @@ async function renderBomEditor(){
       btn.disabled=true; btn.textContent="Re-pushing\u2026";
       let ok=0; const errs=[];
       for(const id of ids){
-        const { error }=await db.rpc("repush_plan",{ p_id:id });
-        if(error) errs.push(error.message); else ok++;
+        const { error }=await db.rpc("engineering_push_to_warehouse",{ p_id:id });
+        if(error) errs.push(/could not find the function/i.test(error.message||"")
+          ? "batch62.sql has not been run yet" : error.message);
+        else ok++;
       }
       if(errs.length) banner(`Re-pushed ${ok}. Failed: ${[...new Set(errs)].join(" | ")}`);
       else banner(`${ok} plan${ok==1?"":"s"} sent back to the warehouse queue.`,true);
@@ -4097,6 +4474,14 @@ async function saveRecord(){
     status:document.getElementById("f-status").value,
     so_number:document.getElementById("f-so").value.trim(),
     mo_number:document.getElementById("f-mo").value.trim()||null,
+    // an id or a pasted Odoo URL, because people paste the URL
+    odoo_mo_id:(()=>{
+      const v=document.getElementById("f-moid").value.trim();
+      if(!v) return null;
+      const m=v.match(/(?:id=|\/)(\d+)/) || v.match(/^(\d+)$/);
+      return m?Number(m[1]):null;
+    })(),
+    mo_created:document.getElementById("f-mocreated").checked,
     model:document.getElementById("f-model").value.trim(),
     customer:document.getElementById("f-customer").value.trim()||null,
     customer_reference:document.getElementById("f-cref").value.trim()||null,
@@ -4905,8 +5290,8 @@ function fgAnswered(r){
   return !!r && (r.fg_skipped===true || !!r.fg_pallet_path || !!r.fg_piece_path);
 }
 function fgUnanswered(r){
-  // asked on either status: Partial complete means a lot is ready, Completed
-  // means the last one is
+  // Completed is the only status that asks for the photos in this build. When
+  // batches ship, Partial complete asks too, because each lot has its own.
   return !!r && r.status==="Completed" && !fgAnswered(r);
 }
 function fgSpotlight(){
@@ -5499,7 +5884,7 @@ function nlcmSetup(){
 
 
 
-const NLC_BUILD = "2026-11-25 20:40";
+const NLC_BUILD = "2026-12-07 14:05";
 /* Baked into the file at export, unlike APP_VERSION which comes from the
    app_releases table and therefore reads the same before and after an
    upload. This is how you tell which build a browser actually has. */
