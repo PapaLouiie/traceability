@@ -1883,7 +1883,7 @@ async function loadList(q){
     else if(withStatus==="completed") qq=qq.eq("status","Completed");
     return qq;
   };
-  const query=mk("id,serial,production_date,so_number,model,customer,customer_reference,light_type,status,record_kind,planned_qty,needs_fabrication,fabrication_stage,mo_number,odoo_mo_id,mo_created,qr_applied,qr_not_required",null,stF==="all"?null:stF)
+  const query=mk(colList("id,serial,production_date,so_number,model,customer,customer_reference,light_type,status,record_kind,planned_qty,needs_fabrication,fabrication_stage,mo_number,odoo_mo_id,mo_created,qr_applied,qr_not_required"),null,stF==="all"?null:stF)
     .order(scol,{ascending:sdir==="asc", nullsFirst:false}).range(0,LPAGE-1);
   const [{ data, error }, totRes, compRes]=await Promise.all([
     query,
@@ -1944,9 +1944,12 @@ async function loadList(q){
        :(TOTALS&&Number(TOTALS.records||0)>Number(TOTALS.with_entries||0)
          ?`<span class="cnt-note">${fmt(Number(TOTALS.records)-Number(TOTALS.with_entries))} of ${fmt(TOTALS.records)} records have nothing logged yet</span>`:"")}
     ${PROGERR?`<span class="cnt-note" style="color:var(--hold)">Row quantities unavailable: ${esc(PROGERR)}</span>`:""}
+    ${MISSINGCOL.size?`<span class="cnt-note" style="color:var(--hold)">${esc(missingColNote())}</span>`:""}
   </div>`;
   if(error){
     if(isJwtErr(error)&&await recoverSession()) return loadList(q);
+    const mc=missingCol(error);
+    if(mc){ MISSINGCOL.add(mc); return loadList(q); }
     list.innerHTML=`<div class="empty">Could not load records: ${esc(error.message)}</div>`; return; }
   if(!data.length){ list.innerHTML=countBar+`<div class="empty">${(q||ranges.length||listFilter.day||listFilter.tag||listFilter.kind||stF!=="all")?"No records match the current search or filters.":"No records yet. Create your first one."}</div>`; return; }
 
@@ -2854,6 +2857,28 @@ function paintRecQty(entries){
    the report and the dashboard show. A record with no entries yet reads as
    nothing made rather than as complete, which is the honest state. */
 let PROG={}, PROGERR=null, TOTALS=null, TOTERR=null;
+/* A page deployed ahead of its SQL batch used to take the records list out
+   entirely, with a raw Postgres message and no way back. Asking for a column
+   that does not exist yet should cost that column and nothing else.
+   A column named here is dropped from the query, remembered for the rest of
+   the session, and the screen says which batch adds it. */
+const COLBATCH={ mo_created:"batch60.sql", mo_created_at:"batch60.sql", mo_created_by:"batch60.sql",
+                 reserved_serial:"batch63.sql" };
+let MISSINGCOL=new Set();
+const colList = cols => cols.split(",").filter(c=>!MISSINGCOL.has(c.trim())).join(",");
+/* Returns the column name if this error is a missing column we can drop. */
+function missingCol(error){
+  const m=/column\s+(?:[\w.]*\.)?"?([\w]+)"?\s+does not exist/i.exec(String(error&&error.message||""));
+  const c=m&&m[1];
+  return c && !MISSINGCOL.has(c) ? c : null;
+}
+function missingColNote(){
+  if(!MISSINGCOL.size) return "";
+  const byBatch={};
+  MISSINGCOL.forEach(c=>{ const b=COLBATCH[c]||"a database batch"; (byBatch[b]=byBatch[b]||[]).push(c); });
+  return Object.entries(byBatch).map(([b,cs])=>
+    `${b} has not been run, so ${cs.join(" and ")} ${cs.length>1?"are":"is"} missing. That part of the screen is switched off until it is.`).join(" ");
+}
 
 function qtyLine(r){
   const planned=r.planned_qty==null?null:Number(r.planned_qty);
@@ -5866,6 +5891,7 @@ function nlcmSetup(){
     paint();
   });
 }
+
 (function(){
   let queued = false;
   const queue = () => {
@@ -5883,7 +5909,7 @@ function nlcmSetup(){
 
 
 
-const NLC_BUILD = "2026-12-07 14:05";
+const NLC_BUILD = "2026-12-07 17:40";
 /* Baked into the file at export, unlike APP_VERSION which comes from the
    app_releases table and therefore reads the same before and after an
    upload. This is how you tell which build a browser actually has. */
