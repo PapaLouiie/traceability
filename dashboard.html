@@ -509,8 +509,16 @@ function renderQty(){
     return;
   }
   const rows=DAILY.slice();
-  const q=rows.reduce((a,r)=>a+Number(r.produced_qty||0),0);
-  const m=rows.reduce((a,r)=>a+Number(r.minutes||0),0);
+  /* One source for the headline figure. Summing the daily rows here and
+     reading production_totals at the top of the page would be two answers to
+     one question on one screen, which is the bug this whole release is about.
+     The daily rows still draw the per day bars, which is what they are for. */
+  const q=(TOTALS&&TOTALS.produced_qty!=null)
+    ? Number(TOTALS.produced_qty)
+    : rows.reduce((a,r)=>a+Number(r.produced_qty||0),0);
+  const m=(TOTALS&&TOTALS.minutes!=null)
+    ? Number(TOTALS.minutes)
+    : rows.reduce((a,r)=>a+Number(r.minutes||0),0);
   const best=rows.reduce((a,r)=>Number(r.produced_qty||0)>Number(a?.produced_qty||0)?r:a, null);
   const cell=(v,l,t)=>`<div class="stat"${t?` title="${t}"`:""}><b>${v}</b><span>${l}</span></div>`;
   const planned=TOTALS?Number(TOTALS.planned_qty||0):null;
@@ -616,12 +624,18 @@ function renderValue(){
   show();
 
   const money=(v,cur)=>`${fmt(Math.round(Number(v)||0))} ${esc(cur||"")}`.trim();
-  const cell=(v,l,tone)=>`<div class="stat"><b${tone?` style="color:${tone}"`:""}>${v}</b><span>${esc(l)}</span></div>`;
+  const cell=(v,l,t)=>`<div class="stat"${t?` title="${esc(t)}"`:""}><b>${v}</b><span>${esc(l)}</span></div>`;
 
+  /* Units produced here is the same number as Produced on the quantity
+     section and in the console: counted worker entries, by the day the work
+     was done. Before batch65 this one answered a different question, so two
+     tiles on the same page disagreed. */
   document.getElementById("valStats").innerHTML=rows.map(r=>
     cell(money(r.total_value,r.currency),"Total value"+(rows.length>1?" ("+r.currency+")":""))+
-    cell(money(r.produced_value,r.currency),"Produced value")+
-    cell(fmt(r.produced_qty),"Units produced")+
+    cell(money(r.produced_value,r.currency),"Produced value",
+      "Worker entries in this range at the plan's unit price. Finished records with nothing logged are not in this figure and are reported underneath.")+
+    cell(fmt(r.produced_qty),"Units produced",
+      "From worker entries at the final assembly stage, counted on the day the work was logged. The same number as Produced above.")+
     cell(fmt(r.priced_records),"Records priced")
   ).join("");
 
@@ -631,9 +645,14 @@ function renderValue(){
   const estN=rows.reduce((a,r)=>a+(Number(r.estimated_records)||0),0);
   const unp=rows.reduce((a,r)=>a+(Number(r.unpriced_records)||0),0);
   const prod=rows.reduce((a,r)=>a+(Number(r.produced_value)||0),0);
+  const estQ=rows.reduce((a,r)=>a+(Number(r.estimated_qty)||0),0);
   const parts=[];
-  if(estN) parts.push(`${fmt(estN)} completed record${estN==1?"":"s"} had no production entries, so the record quantity was used instead. That accounts for ${fmt(Math.round(est))} of the produced value`+
-    (prod>0?` (${Math.round(est/prod*100)}%)`:"")+".");
+  /* The estimate is no longer folded into the produced figure, so it is
+     described as what it is: work that finished without being typed up, and
+     money the figures above therefore leave out. */
+  if(estN) parts.push(`${fmt(estN)} completed record${estN==1?"":"s"} in this range have no production entries at all, so they are not counted above. `+
+    `If they made their full quantity that would be a further ${fmt(estQ)} units worth ${fmt(Math.round(est))}`+
+    (prod>0?` (${Math.round(est/prod*100)}% on top)`:"")+". The missing entries are the thing to chase.");
   if(unp)  parts.push(`${fmt(unp)} record${unp==1?"":"s"} in this range have no price against them yet and count as zero.`);
   if(note) note.innerHTML=parts.join(" ")||"Every record in this range has a price and production entries behind it.";
 }
@@ -1316,7 +1335,7 @@ function nlcmSetup(){
 
 
 
-const NLC_BUILD = "2026-12-07 18:25";
+const NLC_BUILD = "2026-12-07 18:50";
 /* Baked into the file at export, unlike APP_VERSION which comes from the
    app_releases table and therefore reads the same before and after an
    upload. This is how you tell which build a browser actually has. */
