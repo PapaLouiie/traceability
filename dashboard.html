@@ -556,9 +556,22 @@ function renderQty(){
 
 function renderStats(){
   const s=DATA.stats;
-  const cell=(v,l)=>`<div class="stat"><b>${v}</b><span>${l}</span></div>`;
+  const cell=(v,l,t)=>`<div class="stat"${t?` title="${t}"`:""}><b>${v}</b><span>${l}</span></div>`;
+  /* Units came from dashboard_data, which reaches it through the order
+     quantity on records, not through what was actually made. On a page that
+     also shows the worker entry figure the two disagree, and the team has been
+     reading whichever they saw first.
+     So the headline is the entry figure, counted by the day the work was
+     logged, which is the only one that answers "how much did we make". The old
+     number is not relabelled, because I have not seen how it is built and
+     would only be guessing at a name for it. */
+  const prod=TOTALS&&TOTALS.produced_qty!=null?Number(TOTALS.produced_qty):null;
   document.getElementById("stats").innerHTML=
-    cell(fmt(s.records),"Records")+cell(fmt(s.units),"Units")+
+    cell(fmt(s.records),"Records","Records dated in the selected range.")+
+    (prod==null
+      ? cell("\u2013","Produced","Needs batch58. Until it is run this page cannot show what was produced from worker entries.")
+      : cell(fmt(prod),"Produced (worker entries)",
+             "Pieces finished in the selected range, from worker entries at the final assembly stage, counted on the day the work was logged. Not the order quantity."))+
     cell(s.avg_cycle!=null?s.avg_cycle:"0","Avg min/unit")+
     cell(fmt(s.manpower),"Workers")+cell(fmt(s.lines),"Lines");
 }
@@ -1303,7 +1316,7 @@ function nlcmSetup(){
 
 
 
-const NLC_BUILD = "2026-12-02 13:20";
+const NLC_BUILD = "2026-12-07 18:25";
 /* Baked into the file at export, unlike APP_VERSION which comes from the
    app_releases table and therefore reads the same before and after an
    upload. This is how you tell which build a browser actually has. */
