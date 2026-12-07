@@ -1927,7 +1927,15 @@ async function loadList(q){
     ${(()=>{
       if(!TOTALS) return "";
       const ord=Number(TOTALS.order_qty||0), pl=Number(TOTALS.planned_qty||0), md=Number(TOTALS.produced_qty||0);
-      if(!ord && !pl && !md) return "";
+      /* Produced in a period has to be counted from the entries' own days,
+         not from the records dated in that period. Before batch64 only the
+         second number existed, so a week's figure swept in work done in other
+         weeks and missed work done that week on an order planned for another.
+         Without a period selected the two are the same thing. */
+      const per=Number(TOTALS&&TOTALS.produced_period||0);
+      const dys=Number(TOTALS&&TOTALS.period_days||0);
+      const inPeriod=!!(ranges.length && TOTALS && TOTALS.produced_period!=null);
+      if(!ord && !pl && !md && !per) return "";
       return `<div class="cnt-div"></div>
         <div class="cnt" title="What the customer ordered, from the sales order. Counted once per order, however many records it was split into.">
           <span class="n">${fmt(ord)}</span><span class="l">Order qty</span></div>
@@ -1935,9 +1943,15 @@ async function loadList(q){
         <div class="cnt" title="What production was asked to make, added up across the records in this filter.">
           <span class="n">${fmt(pl)}</span><span class="l">Planned qty</span></div>
         <div class="cnt-div"></div>
-        <div class="cnt" title="From worker entries at the final assembly stage, for the records in this filter.">
-          <span class="n" style="color:var(--orange)">${fmt(md)}</span>
-          <span class="l">Produced (worker entries)</span></div>`;
+        <div class="cnt" title="${inPeriod
+            ? "Worker entries whose own day falls in the selected period. Work done this period on an order planned for another one counts here, and work done in another period does not, which is what produced in a period means."
+            : "From worker entries at the final assembly stage, for the records in this filter."}">
+          <span class="n" style="color:var(--orange)">${fmt(inPeriod?per:md)}</span>
+          <span class="l">${inPeriod?"Produced in period (worker entries)":"Produced (worker entries)"}</span></div>
+        ${inPeriod&&dys?`<div class="cnt-div"></div>
+        <div class="cnt" title="Separate days with work logged in the selected period, and the average across them.">
+          <span class="n">${fmt(Math.round(per/dys))}</span>
+          <span class="l">Average per day (${fmt(dys)} day${dys===1?"":"s"})</span></div>`:""}`;
     })()}
     ${stF!=="all"?`<span class="cnt-note">showing ${stF==="open"?"open":"completed"} only</span>`:""}
     ${TOTERR?`<span class="cnt-note" style="color:var(--hold)">Totals unavailable: ${esc(TOTERR)}</span>`
@@ -1945,6 +1959,8 @@ async function loadList(q){
          ?`<span class="cnt-note">${fmt(Number(TOTALS.records)-Number(TOTALS.with_entries))} of ${fmt(TOTALS.records)} records have nothing logged yet</span>`:"")}
     ${PROGERR?`<span class="cnt-note" style="color:var(--hold)">Row quantities unavailable: ${esc(PROGERR)}</span>`:""}
     ${MISSINGCOL.size?`<span class="cnt-note" style="color:var(--hold)">${esc(missingColNote())}</span>`:""}
+    ${(ranges.length && TOTALS && TOTALS.produced_period==null)
+      ?`<span class="cnt-note" style="color:var(--hold)">Produced counts every entry on these records, including work done outside the selected period. batch64.sql makes it count the period only.</span>`:""}
   </div>`;
   if(error){
     if(isJwtErr(error)&&await recoverSession()) return loadList(q);
@@ -5909,7 +5925,7 @@ function nlcmSetup(){
 
 
 
-const NLC_BUILD = "2026-12-07 17:40";
+const NLC_BUILD = "2026-12-07 18:25";
 /* Baked into the file at export, unlike APP_VERSION which comes from the
    app_releases table and therefore reads the same before and after an
    upload. This is how you tell which build a browser actually has. */
