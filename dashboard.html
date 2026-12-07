@@ -360,7 +360,7 @@ const PAL=["#24275E","#F6851F","#3457b2","#1f9d63","#c0392b","#8e44ad","#c9820b"
 const esc=s=>(s==null?"":String(s)).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const fmt=n=>(n==null?"0":Number(n).toLocaleString());
 let SESSION=null, DATA=null, RANGE={from:"",to:""};
-let DAILY=null, DAILYERR=null, TOTALS=null;
+let DAILY=null, DAILYERR=null, TOTALS=null, MOSUM=null;
 let QR=null, QRERR=null;
 // Status colours, not categorical ones: these encode state, not identity.
 // Green applied, red not applied, slate for not answered. Slate is
@@ -446,7 +446,7 @@ function renderShell(){
 async function load(){
   document.getElementById("grid").innerHTML=`<div class="card full"><div class="spinner"></div></div>`;
   document.getElementById("stats").innerHTML="";
-  const [{ data, error }, qrRes, valRes, dayRes, totRes]=await Promise.all([
+  const [{ data, error }, qrRes, valRes, dayRes, totRes, moRes]=await Promise.all([
     db.rpc("dashboard_data",{ p_from:RANGE.from||null, p_to:RANGE.to||null }),
     db.rpc("qr_compliance_summary",{ p_from:RANGE.from||null, p_to:RANGE.to||null }),
     /* The database decides whether this person may see value, not the page.
@@ -455,10 +455,12 @@ async function load(){
        flag to get wrong, and nothing to find by reading the page. */
     db.rpc("production_value",{ p_from:RANGE.from||null, p_to:RANGE.to||null }),
     db.rpc("production_daily",{ p_from:RANGE.from||null, p_to:RANGE.to||null }),
-    db.rpc("production_totals",{ p_from:RANGE.from||null, p_to:RANGE.to||null }).then(r=>r,()=>({data:null}))
+    db.rpc("production_totals",{ p_from:RANGE.from||null, p_to:RANGE.to||null }).then(r=>r,()=>({data:null})),
+    db.rpc("mo_created_summary",{ p_from:RANGE.from||null, p_to:RANGE.to||null }).then(r=>r,()=>({data:null}))
   ]);
   DAILY = (dayRes && !dayRes.error) ? (dayRes.data||[]) : null;
   TOTALS = (totRes && !totRes.error && totRes.data && totRes.data[0]) ? totRes.data[0] : null;
+  MOSUM  = (moRes  && !moRes.error  && moRes.data  && moRes.data[0])  ? moRes.data[0]  : null;
   DAILYERR = dayRes && dayRes.error ? String(dayRes.error.message||"") : null;
   VAL = (valRes && !valRes.error) ? (valRes.data||[]) : null;
   /* A refusal and a missing function look identical from here, and silence
@@ -521,7 +523,9 @@ function renderQty(){
     cell(fmt(rows.length),"Days with output")+
     cell(rows.length?fmt(Math.round(q/rows.length)):"0","Average per day")+
     cell(best?fmt(best.produced_qty):"0","Best day")+
-    cell(m?(q/(m/60)).toFixed(1):"0","Per labour hour");
+    cell(m?(q/(m/60)).toFixed(1):"0","Per labour hour")+
+    (MOSUM?cell(fmt(MOSUM.missing),"Without an MO in Odoo",
+      `${fmt(MOSUM.created)} of ${fmt(MOSUM.records)} records in this range have the MO created box ticked`):"");
 
   // the two are counted on different days, and a reader comparing them
   // deserves to be told that rather than left to work it out
@@ -1299,7 +1303,7 @@ function nlcmSetup(){
 
 
 
-const NLC_BUILD = "2026-11-29 11:10";
+const NLC_BUILD = "2026-12-02 13:20";
 /* Baked into the file at export, unlike APP_VERSION which comes from the
    app_releases table and therefore reads the same before and after an
    upload. This is how you tell which build a browser actually has. */
