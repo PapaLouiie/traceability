@@ -640,8 +640,14 @@ function toggleTheme(){
 }
 const root=document.getElementById("root");
 const esc=s=>(s==null?"":String(s)).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
-const STATUSES=["Draft","Warehouse","Returned to Engineering","Pushed","Accepted","Returned"];
-const STONE={Draft:"",Warehouse:"warn","Returned to Engineering":"hold",Pushed:"info",Accepted:"ok",Returned:"hold",Completed:"ok"};
+/* Rescheduled Plan sits between a return and the warehouse. A plan comes back
+   from assembly or the warehouse into Returned, planning revises it and pushes
+   it to Rescheduled Plan, and engineering works from that column: fix the BOM,
+   push to Warehouse. Without it a revised plan was indistinguishable from one
+   nobody had looked at yet. */
+const RESCHED="Rescheduled Plan";
+const STATUSES=["Draft","Warehouse","Returned to Engineering","Pushed","Accepted","Returned","Rescheduled Plan"];
+const STONE={Draft:"",Warehouse:"warn","Returned to Engineering":"hold",Pushed:"info",Accepted:"ok",Returned:"hold","Rescheduled Plan":"info",Completed:"ok"};
 /* The first four are a BOM being wrong. The last is nothing being wrong with
    the BOM at all: the parts are simply not here and none are on the way,
    which is a planning problem rather than an engineering one. */
@@ -798,6 +804,7 @@ const may=(s,w)=>{ const p=PERMS[s]; if(!p) return true; return w==="edit"?!!p.e
       const by={}; PLANS.filter(isBacklog).forEach(p=>{ by[p.plan_status]=(by[p.plan_status]||0)+1; });
       const LBL={Draft:"in planning",Warehouse:"at the warehouse",
         "Returned to Engineering":"returned to engineering",Pushed:"in the assembly queue",
+        "Rescheduled Plan":"rescheduled, waiting on engineering",
         Returned:"returned to planning"};
       const where=Object.keys(by).sort((a,b)=>by[b]-by[a])
         .map(k=>`${by[k]} ${LBL[k]||k}`).join(", ");
@@ -894,7 +901,7 @@ function renderShell(){
         <input type="date" id="dayFilter" style="max-width:160px" title="One planned date. Choosing a day clears the weeks.">
         <select id="statusFilter" style="max-width:130px">
           <option value="">Status: all</option><option>Draft</option><option>Warehouse</option>
-          <option>Returned to Engineering</option><option>Pushed</option>
+          <option>Returned to Engineering</option><option>Rescheduled Plan</option><option>Pushed</option>
           <option>Accepted</option><option value="Returned">Returned to planning</option>
         </select>
         <select id="afpFilter" style="max-width:130px">
@@ -1226,11 +1233,101 @@ function moEligible(p){
   if(p.odoo_state==="cancel") return "delivery cancelled";
   if(!(p.planned_qty??p.so_qty)) return "no planned qty";
   if(!p.planned_date) return "no planned week";
-  // Stock is confirmed by the warehouse after the push, not before it.
+  // odoo-sync refuses outright unless stock is confirmed, so saying so here
+  // beats offering a button that is certain to come back with an error. It
+  // matters most in the warehouse queue, where unconfirmed stock is exactly
+  // what the queue is full of.
+  if(p.bom_stock_status!=="In Stock")
+    return p.bom_stock_status ? `BOM stock is ${String(p.bom_stock_status).toLowerCase()}` : "BOM stock not confirmed";
   return null;
 }
+/* One MO path for every screen that can select plans. The sheet and the
+   warehouse queue both come through here, so the eligibility checks, the
+   not-pushed-yet warning and the already-has-an-MO question cannot drift apart
+   between the two. The single plan modal keeps its own flow because it can show
+   the product, the quantity and the week for the one plan in front of you. */
+async function runCreateMO(ids, btn){
+  const sel=(ids||[]).map(id=>PLANS.find(p=>p.id===id)).filter(Boolean);
+  if(!sel.length) return;
+  const ineligible=sel.map(p=>({p,why:moEligible(p)})).filter(x=>x.why);
+  const withMO=sel.filter(p=>!moEligible(p)&&p.odoo_mo);
+  const fresh=sel.filter(p=>!moEligible(p)&&!p.odoo_mo);
+  if(!fresh.length&&!withMO.length){
+    return banner("None of the selected plans can get an MO ("+((ineligible[0]||{}).why||"nothing eligible")+").");
+  }
+  const unpushedN=fresh.concat(withMO).filter(p=>!["Pushed","Accepted"].includes(p.plan_status)).length;
+  const ok1=await appConfirm("Create draft MOs in Odoo",
+    `Draft manufacturing orders will be created for <b>${fresh.length+withMO.length}</b> plan(s).`+
+    (ineligible.length?`<br><br><b>${ineligible.length}</b> will be skipped: ${esc([...new Set(ineligible.map(x=>x.why))].join(", "))}.`:"")+
+    (unpushedN?`<br><br><span style="color:var(--orange);font-weight:700">\u26a0 ${unpushedN}</span> of them are not pushed yet. Pushing first is recommended, but they will be included if you continue.`:"")+
+    `<br><br>Nothing is confirmed automatically.`,"Continue",unpushedN?"warn":undefined);
+  if(!ok1) return;
+  let mode="fresh";
+  if(withMO.length){
+    mode=await appDialog({ title:"Some plans already have MOs", tone:"warn",
+      html:`<b>${withMO.length}</b> of the selected plan(s) already have MOs in Odoo:<br><div style="margin:8px 0;padding:8px 10px;background:var(--bg);border-radius:8px;font-size:12.5px">${withMO.slice(0,8).map(p=>`${esc(p.odoo_mo)} <span style="color:var(--muted)">(${esc(p.odoo_so||"")})</span>`).join("<br>")}${withMO.length>8?"<br>...":""}</div>Please check Odoo first. Only recreate MOs that were deleted there, for example to fix a BOM.`,
+      buttons:[
+        {label:"Cancel", value:null, cls:"ghost"},
+        ...(fresh.length?[{label:`Skip these, create ${fresh.length} new`, value:"fresh", cls:"ghost"}]:[]),
+        {label:"Recreate these too", value:"force", cls:"danger"},
+      ]});
+    if(mode===null) return;
+  }
+  const doForce=mode==="force";
+  const work=doForce?fresh.concat(withMO):fresh;
+  if(btn) btn.disabled=true;
+  let ok=0, fail=0, firstErr="";
+  for(let i=0;i<work.length;i++){
+    if(btn) btn.textContent=`Creating ${i+1}/${work.length}...`;
+    try{
+      const j=await createMO(work[i].id, doForce&&!!work[i].odoo_mo);
+      work[i].odoo_mo=j.mo; work[i].odoo_mo_id=j.mo_id; ok++;
+    }catch(e){ fail++; if(!firstErr) firstErr=String(e.message||e); }
+  }
+  banner(`MOs created: ${ok}${fail?`, failed: ${fail} (first error: ${firstErr})`:""}${ineligible.length?`, skipped: ${ineligible.length}`:""}.`, !fail);
+  draw();
+}
+/* Where a push from a planning screen actually sends a plan. One definition,
+   used by the plan modal, the spreadsheet's bulk push and the kanban drag, so
+   no route can quietly bypass engineering.
+   A plan that came back to planning, whether assembly sent it back or the
+   warehouse did, goes to Rescheduled plan rather than straight to the
+   warehouse. Engineering revises the BOM and sends it on from there.
+   Returned to Engineering is left alone: it is already engineering's, with its
+   own tab in the BOM editor. */
+function pushRoute(p){
+  const st=p&&p.plan_status;
+  if(st==="Returned") return {
+    rpc:"reschedule_plan", verb:"sent to Rescheduled plan",
+    ok:"Sent to Rescheduled plan. Engineering revises the BOM and pushes it to the warehouse from there." };
+  if(st===RESCHED||st==="Returned to Engineering") return {
+    rpc:"engineering_push_to_warehouse", verb:"sent to the warehouse queue",
+    ok:"Plan sent back to the warehouse queue." };
+  return { rpc:"push_plan", verb:"pushed to the warehouse queue",
+    ok:"Plan pushed to the warehouse queue for material issuance." };
+}
+/* batch62 is what makes a rescheduled plan pushable. Until it is run the push
+   fails with a missing function, which is worth saying plainly rather than
+   showing the raw message. */
+function pushErr(e, route){
+  const m=String((e&&e.message)||e||"");
+  return (route.rpc==="engineering_push_to_warehouse" && /could not find the function/i.test(m))
+    ? "This needs batch62.sql, which has not been run yet. Until then, engineering pushes these from the BOM editor."
+    : m;
+}
+/* The MO belongs to the plan, so creating it from the warehouse queue is the
+   same action planning has in the sheet. It sits here because the warehouse is
+   looking at the plan at the moment stock is issued, which in practice is when
+   somebody notices the MO was never made. */
+function moActHtml(p, canAct){
+  if(p.odoo_mo) return moLink(p,`<span class="chip" data-tone="ok" title="MO in Odoo. Click to open it.">MO: ${esc(p.odoo_mo)}</span>`);
+  if(!canAct) return "";
+  const bad=moEligible(p);
+  if(bad) return `<button class="btn ghost sm" disabled title="Cannot create an MO: ${esc(bad)}">\u2699 Create MO</button>`;
+  return `<button class="btn ghost sm" data-whmo="${p.id}" title="Create a draft manufacturing order in Odoo">\u2699 Create MO</button>`;
+}
 function isBacklog(p){
-  return ["Draft","Warehouse","Returned to Engineering","Pushed","Returned"].includes(p.plan_status)
+  return ["Draft","Warehouse","Returned to Engineering","Pushed","Returned",RESCHED].includes(p.plan_status)
     && p.planned_date && p.planned_date<weekStartToday()
     && p.odoo_state!=="done" && p.odoo_state!=="cancel";
 }
@@ -1342,8 +1439,8 @@ async function load(){
       // shipped/cancelled complement (never the same rows twice)
       const t0=new Date().toISOString();
       let active;
-      try{ active=await fetchPlans(["Draft","Warehouse","Returned to Engineering","Pushed","Returned"], true); }
-      catch(e){ active=await fetchPlans(["Draft","Warehouse","Returned to Engineering","Pushed","Returned"]); }
+      try{ active=await fetchPlans(["Draft","Warehouse","Returned to Engineering","Pushed","Returned",RESCHED], true); }
+      catch(e){ active=await fetchPlans(["Draft","Warehouse","Returned to Engineering","Pushed","Returned",RESCHED]); }
       PLANS=active; draw();
       loadAttCounts().then(()=>draw());
       loadPrices().then(()=>draw());
@@ -1428,7 +1525,7 @@ function filtered(){
 
 function cardHTML(p){
   const rib=p.afp===true?'<span class="rib afp">AFP</span>':(p.afp===false?'<span class="rib noafp">NOT AFP</span>':"");
-  return `<div class="pcard${rib?" has-rib":""}" draggable="${may("planning","edit")&&(p.plan_status==="Draft"||p.plan_status==="Returned"||p.plan_status==="Returned to Engineering")?"true":"false"}" data-id="${p.id}">
+  return `<div class="pcard${rib?" has-rib":""}" draggable="${may("planning","edit")&&(p.plan_status==="Draft"||p.plan_status==="Returned"||p.plan_status==="Returned to Engineering"||p.plan_status===RESCHED)?"true":"false"}" data-id="${p.id}">
     ${rib}
     <div class="t">${soLink(p, esc(p.odoo_so||p.sap_so||"(no SO)"))}
       ${p.plan_indicator==="Late"?'<span class="late">LATE</span>':""}
@@ -1436,6 +1533,7 @@ function cardHTML(p){
       ${p.plan_status==="Returned"?'<span class="late" style="background:var(--warn)" title="Returned to planning by assembly">RETURNED</span>':""}
       ${p.plan_status==="Warehouse"?'<span class="late" style="background:var(--warn)" title="Waiting on warehouse material issuance">WAREHOUSE</span>':""}
       ${p.plan_status==="Returned to Engineering"?'<span class="late" title="BOM rejected by the warehouse">BOM REJECTED</span>':""}
+      ${p.plan_status===RESCHED?'<span class="late" style="background:var(--info)" title="Revised by planning, waiting on engineering to fix the BOM and push it to the warehouse">RESCHEDULED</span>':""}
       ${p.odoo_state==="cancel"?'<span class="late">CANCELLED</span>':""}
       ${p.odoo_mo?moLink(p,"\u2699 MO","mobadge"):""}
       ${p.plan_status==="Returned to Engineering"&&p.warehouse_reasons&&p.warehouse_reasons.length?`<div class="wh-why">${p.warehouse_reasons.map(r=>`<span class="chip" data-tone="hold">${esc(r)}</span>`).join("")}${p.warehouse_note?`<span class="chip" title="${esc(p.warehouse_note)}">note</span>`:""}</div>`:""}
@@ -1551,7 +1649,8 @@ function drawKanban(v){
     ["Returned to Engineering","Returned to engineering","hold", rows.filter(p=>p.plan_status==="Returned to Engineering")],
     ["Pushed","Assembly queue","info", rows.filter(p=>p.plan_status==="Pushed")],
     ["Returned","Returned to planning","hold", rows.filter(p=>p.plan_status==="Returned")],
-    ["Accepted","Accepted / other","ok", rows.filter(p=>!["Draft","Warehouse","Returned to Engineering","Pushed","Returned"].includes(p.plan_status))]
+    [RESCHED,"Rescheduled plan","info", rows.filter(p=>p.plan_status===RESCHED)],
+    ["Accepted","Accepted / other","ok", rows.filter(p=>!["Draft","Warehouse","Returned to Engineering","Pushed","Returned",RESCHED].includes(p.plan_status))]
   ];
   const colBody=(key,cards)=>{
     const cap=key==="Accepted"?30:200;
@@ -1670,7 +1769,28 @@ function drawKanban(v){
     c.addEventListener("dragstart",e=>{ c.classList.add("dragging"); e.dataTransfer.setData("text/plain",c.dataset.id); });
     c.addEventListener("dragend",()=>c.classList.remove("dragging"));
   });
-  // drag a draft/returned card into Warehouse to push it there for material issuance
+  // planning drags a returned card into Rescheduled once it has been revised
+  const resched=v.querySelector(`.kb-col[data-st="${RESCHED}"]`);
+  if(resched && may("planning","edit")){
+    resched.addEventListener("dragover",e=>{ e.preventDefault(); resched.classList.add("dragover"); });
+    resched.addEventListener("dragleave",()=>resched.classList.remove("dragover"));
+    resched.addEventListener("drop",async e=>{
+      e.preventDefault(); resched.classList.remove("dragover");
+      const id=e.dataTransfer.getData("text/plain");
+      // dropping a card back on the column it is already in is a slip, not a
+      // request. reschedule_plan would refuse it and the error would read as
+      // though something were wrong with the plan.
+      if((PLANS.find(x=>x.id===id)||{}).plan_status===RESCHED) return;
+      busy(true);
+      const { error }=await db.rpc("reschedule_plan",{ p_id:id });
+      busy(false);
+      if(error){ banner(error.message); return; }
+      banner("Rescheduled. Engineering picks it up from here to fix the BOM and push it to the warehouse.",true);
+      await load();
+    });
+  }
+
+  // drag a draft/returned/rescheduled card into Warehouse for material issuance
   const pushed=v.querySelector('.kb-col[data-st="Warehouse"]');
   if(pushed && may("planning","edit")){
     pushed.addEventListener("dragover",e=>{ e.preventDefault(); pushed.classList.add("dragover"); });
@@ -1679,12 +1799,14 @@ function drawKanban(v){
       e.preventDefault(); pushed.classList.remove("dragover");
       const id=e.dataTransfer.getData("text/plain");
       const pl=PLANS.find(x=>x.id===id);
-      const rejected=pl&&pl.plan_status==="Returned to Engineering";
+      // dropping a returned plan here does not skip engineering: the router
+      // sends it to Rescheduled plan, the same as the button would
+      const route=pushRoute(pl);
       busy(true);
-      const { error }=await db.rpc(rejected?"repush_plan":"push_plan",{ p_id:id });
+      const { error }=await db.rpc(route.rpc,{ p_id:id });
       busy(false);
-      if(error){ banner(error.message); return; }
-      banner(rejected?"Plan sent back to the warehouse queue.":"Plan pushed to the warehouse queue for material issuance.",true);
+      if(error){ banner(pushErr(error,route)); return; }
+      banner(route.ok,true);
       await load();
     });
   }
@@ -1696,7 +1818,7 @@ function miniCardHTML(p){
   const cust=(p.customer||"").slice(0,26);
   const stock=p.bom_stock_status?p.bom_stock_status.replace("In Stock","IS").replace("Partial Stock","PS").replace("Cargo/PO Item","CG"):"";
   const mrib=p.afp===true?'<span class="rib afp">AFP</span>':(p.afp===false?'<span class="rib noafp">NOT</span>':"");
-  return `<div class="cal-mini pcard${mrib?" has-rib":""}" draggable="${may("planning","edit")&&(p.plan_status==="Draft"||p.plan_status==="Returned"||p.plan_status==="Returned to Engineering")?"true":"false"}"
+  return `<div class="cal-mini pcard${mrib?" has-rib":""}" draggable="${may("planning","edit")&&(p.plan_status==="Draft"||p.plan_status==="Returned"||p.plan_status==="Returned to Engineering"||p.plan_status===RESCHED)?"true":"false"}"
     data-id="${p.id}" data-status="${p.plan_status}" title="${esc(p.product_name||p.model||"")} \u00b7 ${esc(p.customer||"")} \u00b7 ${esc(p.bom_stock_status||"no stock status")}${p.odoo_state?" \u00b7 DN "+esc(DNLABEL[p.odoo_state]||p.odoo_state):""}">
     ${mrib}
     <div class="l1"><b>${esc(p.odoo_so||p.model||"plan")}</b>${p.planned_qty?" \u00b7 "+p.planned_qty:""}
@@ -2016,48 +2138,8 @@ function drawSheet(v){
     SHFOCUS=null;
   }
   const shMOBtn=v.querySelector("#shMO");
-  if(shMOBtn) shMOBtn.onclick=async()=>{
-    const ids=[...v.querySelectorAll(".shSel:checked")].map(c=>c.dataset.sel);
-    if(!ids.length) return;
-    const sel=ids.map(id=>PLANS.find(p=>p.id===id)).filter(Boolean);
-    const ineligible=sel.map(p=>({p,why:moEligible(p)})).filter(x=>x.why);
-    const withMO=sel.filter(p=>!moEligible(p)&&p.odoo_mo);
-    const fresh=sel.filter(p=>!moEligible(p)&&!p.odoo_mo);
-    if(!fresh.length&&!withMO.length){
-      return banner("None of the selected plans can get an MO ("+(ineligible[0]?.why||"nothing eligible")+").");
-    }
-    const unpushedN=fresh.concat(withMO).filter(p=>!["Pushed","Accepted"].includes(p.plan_status)).length;
-    const ok1=await appConfirm("Create draft MOs in Odoo",
-      `Draft manufacturing orders will be created for <b>${fresh.length+withMO.length}</b> plan(s).`+
-      (ineligible.length?`<br><br><b>${ineligible.length}</b> will be skipped: ${esc([...new Set(ineligible.map(x=>x.why))].join(", "))}.`:"")+
-      (unpushedN?`<br><br><span style="color:var(--orange);font-weight:700">\u26a0 ${unpushedN}</span> of them are not pushed yet. Pushing first is recommended, but they will be included if you continue.`:"")+
-      `<br><br>Nothing is confirmed automatically.`,"Continue",unpushedN?"warn":undefined);
-    if(!ok1) return;
-    let mode="fresh";
-    if(withMO.length){
-      mode=await appDialog({ title:"Some plans already have MOs", tone:"warn",
-        html:`<b>${withMO.length}</b> of the selected plan(s) already have MOs in Odoo:<br><div style="margin:8px 0;padding:8px 10px;background:var(--bg);border-radius:8px;font-size:12.5px">${withMO.slice(0,8).map(p=>`${esc(p.odoo_mo)} <span style="color:var(--muted)">(${esc(p.odoo_so||"")})</span>`).join("<br>")}${withMO.length>8?"<br>...":""}</div>Please check Odoo first. Only recreate MOs that were deleted there, for example to fix a BOM.`,
-        buttons:[
-          {label:"Cancel", value:null, cls:"ghost"},
-          ...(fresh.length?[{label:`Skip these, create ${fresh.length} new`, value:"fresh", cls:"ghost"}]:[]),
-          {label:"Recreate these too", value:"force", cls:"danger"},
-        ]});
-      if(mode===null) return;
-    }
-    const doForce=mode==="force";
-    const work=doForce?fresh.concat(withMO):fresh;
-    shMOBtn.disabled=true;
-    let ok=0, fail=0, firstErr="";
-    for(let i=0;i<work.length;i++){
-      shMOBtn.textContent=`Creating ${i+1}/${work.length}...`;
-      try{
-        const j=await createMO(work[i].id, doForce&&!!work[i].odoo_mo);
-        work[i].odoo_mo=j.mo; work[i].odoo_mo_id=j.mo_id; ok++;
-      }catch(e){ fail++; if(!firstErr) firstErr=String(e.message||e); }
-    }
-    banner(`MOs created: ${ok}${fail?`, failed: ${fail} (first error: ${firstErr})`:""}${ineligible.length?`, skipped: ${ineligible.length}`:""}.`, !fail);
-    draw();
-  };
+  if(shMOBtn) shMOBtn.onclick=()=>runCreateMO(
+    [...v.querySelectorAll(".shSel:checked")].map(c=>c.dataset.sel), shMOBtn);
   v.querySelectorAll(".shSel").forEach(cb=>cb.onchange=()=>{
     if(cb.checked) selected.add(cb.dataset.sel); else selected.delete(cb.dataset.sel); updBtns(); });
   document.getElementById("shAll").onchange=e=>{
@@ -2125,17 +2207,21 @@ function drawSheet(v){
       if(!go) return;
     }
     pushBtn.disabled=true; pushBtn.textContent="Pushing\u2026"; busy(true);
-    let ok=0; const errs=[];
+    // a mixed selection is normal: drafts go to the warehouse, returned plans
+    // go to engineering, and the count says which went where
+    let toWh=0, toEng=0; const errs=[];
     for(const p of ready){
-      const { error }=await db.rpc("push_plan",{ p_id:p.id });
-      if(error) errs.push(`${p.odoo_so||p.sap_so||"plan"}: ${error.message}`);
-      else ok++;
+      const route=pushRoute(p);
+      const { error }=await db.rpc(route.rpc,{ p_id:p.id });
+      if(error) errs.push(`${p.odoo_so||p.sap_so||"plan"}: ${pushErr(error,route)}`);
+      else if(route.rpc==="reschedule_plan") toEng++; else toWh++;
     }
     busy(false);
+    const did=[toWh?`${toWh} to the warehouse queue`:"", toEng?`${toEng} to Rescheduled plan for engineering`:""].filter(Boolean).join(", ");
     if(errs.length)
-      banner(`Pushed ${ok} of ${ready.length}. ${errs.length} refused: ${errs.slice(0,3).join(" | ")}${errs.length>3?` and ${errs.length-3} more`:""}`);
+      banner(`Pushed ${toWh+toEng} of ${ready.length}${did?` (${did})`:""}. ${errs.length} refused: ${errs.slice(0,3).join(" | ")}${errs.length>3?` and ${errs.length-3} more`:""}`);
     else
-      banner(`Pushed ${ok} plan${ok===1?"":"s"} to the warehouse queue${undated.length?`. ${undated.length} left unpushed, with no planned date`:""}.`,true);
+      banner(`Pushed ${toWh+toEng} plan${toWh+toEng===1?"":"s"}: ${did}${undated.length?`. ${undated.length} left unpushed, with no planned date`:""}.`,true);
     await load();
   };
 }
@@ -2246,17 +2332,22 @@ function drawWarehouse(v){
       ${has&&canAct?`<input type="checkbox" class="wh-av" data-av="${p.id}" data-k="${key}" ${checked}>`:""}
     </label>`;
   };
+  const canMO=canAct||may("planning","edit");
+  const noMO=rows.filter(p=>!p.odoo_mo).length;
   const bulkBar=canAct&&rows.length?`
     <div class="toolbar" style="margin-bottom:12px">
       <label style="display:flex;align-items:center;gap:6px;font-size:13px"><input type="checkbox" id="wAll"> Select all</label>
       <button class="btn primary" id="wAppSel" disabled>Approve selected (0)</button>
       <button class="btn danger" id="wRejSel" disabled>Reject selected (0)</button>
+      ${canMO?`<span style="border-left:1px solid var(--line);height:24px"></span>
+      <button class="btn ghost" id="wMOSel" disabled>\u2699 Create MOs (0)</button>`:""}
     </div>`:"";
   // the report reads history, so it stays available to anyone who can open this
   // view, including read-only roles, and whether or not the queue has rows today
   const repBar=`<div class="toolbar" style="margin-bottom:12px">
       <button class="btn ghost" id="whIssued">Materials issued report</button>
       <button class="btn ghost" id="whXls"${rows.length?"":" disabled"}>Export queue to Excel (${rows.length})</button>
+      ${noMO?`<span class="chip" data-tone="warn" title="These plans have no manufacturing order in Odoo yet. Use the MO filter above to see only those.">${noMO} without an MO</span>`:""}
       <span class="m" style="color:var(--muted)">What was issued, by date. The export is whatever the filters above are showing.</span>
     </div>`;
   v.innerHTML=queueStrip("Warehouse",rows)+repBar+bulkBar+(rows.length?rows.map(p=>`
@@ -2283,6 +2374,7 @@ function drawWarehouse(v){
       <div class="act">
         ${canAct?`<button class="btn primary sm" data-wapp="${p.id}">Material issued</button>
         <button class="btn danger" data-wrej="${p.id}">Return</button>`:'<span class="chip" data-tone="warn">Awaiting warehouse</span>'}
+        ${moActHtml(p,canMO)}
         ${may("planning","edit")?`<button class="btn ghost sm" data-pull="${p.id}" title="Pull this plan back out of the queue">Pull back</button>`:""}
       </div>
     </div>`).join("")
@@ -2294,14 +2386,18 @@ function drawWarehouse(v){
   if(wx) wx.onclick=()=>exportWarehouseQueue(rows);
   const ib=v.querySelector("#whIssued");
   if(ib) ib.onclick=()=>issuedReportModal();
+  // wired before the read-only return so that somebody who can plan but not
+  // act on the warehouse still gets the MO buttons
+  v.querySelectorAll("[data-whmo]").forEach(b=>b.onclick=()=>runCreateMO([b.dataset.whmo],b));
   if(!canAct) return;
 
   const selCount=()=>[...v.querySelectorAll(".wSel:checked")].length;
   const refreshSel=()=>{
     const n=selCount();
-    const a=v.querySelector("#wAppSel"), r=v.querySelector("#wRejSel");
+    const a=v.querySelector("#wAppSel"), r=v.querySelector("#wRejSel"), m=v.querySelector("#wMOSel");
     if(a){ a.disabled=!n; a.textContent=`Approve selected (${n})`; }
     if(r){ r.disabled=!n; r.textContent=`Reject selected (${n})`; }
+    if(m){ m.disabled=!n; m.textContent=`\u2699 Create MOs (${n})`; }
   };
   v.querySelectorAll(".wSel").forEach(c=>c.onchange=refreshSel);
   const wa=v.querySelector("#wAll");
@@ -2340,6 +2436,8 @@ function drawWarehouse(v){
   v.querySelectorAll("[data-wrej]").forEach(b=>b.onclick=()=>rejectModal([b.dataset.wrej]));
   const rejB=v.querySelector("#wRejSel");
   if(rejB) rejB.onclick=()=>rejectModal(selIds());
+  const moB=v.querySelector("#wMOSel");
+  if(moB) moB.onclick=()=>runCreateMO(selIds(),moB);
 }
 
 /* ---------------- report an issue or request a feature ---------------- */
@@ -2927,7 +3025,10 @@ async function planModal(pLite){
     if(error){ banner("Could not open the plan: "+error.message); return; }
     p=full;
   }
-  const canEdit=may("planning","edit") && (!p || p.plan_status==="Draft" || p.plan_status==="Returned" || p.plan_status==="Returned to Engineering");
+  // Rescheduled Plan belongs here: the whole point of the status is that
+  // engineering revises the BOM while the plan sits in it. Leaving it out made
+  // the modal read only and hid the push button entirely.
+  const canEdit=may("planning","edit") && (!p || p.plan_status==="Draft" || p.plan_status==="Returned" || p.plan_status==="Returned to Engineering" || p.plan_status===RESCHED);
   // a cancelled sibling = same SO + same product from a previous DN generation;
   // its planning work can be copied across on request
   let SIB=null;
@@ -3052,9 +3153,9 @@ async function planModal(pLite){
         <button class="btn primary" id="p-save">${p?"Save plan":"Create plan"}</button>
         ${p?`${(p.record_kind==="Non-Production")
               ?`<button class="btn orange" id="p-complete">Complete (no assembly)</button>`
-              :(p.plan_status==="Returned to Engineering"
+              :(p.plan_status==="Returned to Engineering"||p.plan_status===RESCHED
                  ?`<button class="btn orange" id="p-repush">Fix and re-push to warehouse</button>`
-                 :`<button class="btn orange" id="p-push">Push to warehouse</button>`)}
+                 :`<button class="btn orange" id="p-push">${p.plan_status==="Returned"?"Send to engineering":"Push to warehouse"}</button>`)}
         <button class="btn ghost" id="p-split">Split qty</button>
         <button class="btn ghost" id="p-unsplit" type="button" hidden style="display:none">Merge split back</button>
         ${p?`<button class="btn ghost" id="p-att" type="button">\ud83d\udcce Attachments${ATTMAP[p.id]?" ("+ATTMAP[p.id]+")":""}</button>`:""}
@@ -3175,10 +3276,11 @@ async function planModal(pLite){
     const { error:e1, partial:pw }=await savePlanFields(p.id, collect());
     if(e1){ busy(false); pmsg(e1.message); return; }
     if(pw) banner(pw);
-    const { error }=await db.rpc("push_plan",{ p_id:p.id });
+    const route=pushRoute(p);
+    const { error }=await db.rpc(route.rpc,{ p_id:p.id });
     busy(false);
-    if(error){ pmsg(error.message); return; }
-    banner("Plan pushed to the warehouse queue for material issuance.",true); close(); await load();
+    if(error){ pmsg(pushErr(error,route)); return; }
+    banner(route.ok,true); close(); await load();
   };
   const fabSel=bg.querySelector("#p-needs_fabrication");
   const fabRow=bg.querySelector("#p-fabrow");
@@ -3193,10 +3295,11 @@ async function planModal(pLite){
     const { error:e1, partial:pw }=await savePlanFields(p.id, collect());
     if(e1){ busy(false); pmsg(e1.message); return; }
     if(pw) banner(pw);
-    const { error }=await db.rpc("repush_plan",{ p_id:p.id });
+    const route=pushRoute(p);
+    const { error }=await db.rpc(route.rpc,{ p_id:p.id });
     busy(false);
-    if(error){ pmsg(error.message); return; }
-    banner("Plan sent back to the warehouse queue.",true); close(); await load();
+    if(error){ pmsg(pushErr(error,route)); return; }
+    banner(route.ok,true); close(); await load();
   };
   const aiBtn=bg.querySelector("#p-ai");
   if(aiBtn) aiBtn.onclick=async()=>{
@@ -3531,7 +3634,7 @@ function nlcmSetup(){
 
 
 
-const NLC_BUILD = "2026-11-25 19:30";
+const NLC_BUILD = "2026-12-07 10:55";
 /* Baked into the file at export, unlike APP_VERSION which comes from the
    app_releases table and therefore reads the same before and after an
    upload. This is how you tell which build a browser actually has. */
