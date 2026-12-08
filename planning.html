@@ -1351,7 +1351,31 @@ function aiTargets(mode){
 }
 
 let APP_VERSION=(function(){try{return localStorage.getItem("nlc-latest-version")||"1.0.0";}catch(e){return "1.0.0";}})();
-const SNAP_KEY="nlc-plans-snap-"+LIST_COLS.length;
+/* The board is loaded in two halves for a fast first paint. They have to add
+   up to the whole table, and they did not: the first half took the live
+   statuses, the second took odoo_state done or cancel, and an Accepted plan
+   whose delivery is still open belonged to neither. Those plans were never
+   loaded at all, so searching the board could not find them. Running the Odoo
+   sync touched their updated_at, the delta picked them up, and they appeared
+   until the next refresh dropped them again.
+   ACTIVE is now the one definition, and the second half is its exact
+   complement rather than a guess at what is left. */
+/* Accepted orders that nobody has started, so planning can take them back and
+   reschedule without chasing assembly. The list is asked for once and the
+   board offers the action only where it applies, rather than offering it
+   everywhere and explaining the refusal afterwards. */
+let PULLABLE=new Set(), PULLREC={};
+async function loadPullable(){
+  const { data, error }=await db.rpc("accepted_not_started").then(r=>r,e=>({data:null,error:e}));
+  if(error || !Array.isArray(data)) return;   // batch67 not run: the board just does not offer it
+  PULLABLE=new Set(data.map(r=>r.plan_id));
+  PULLREC={}; data.forEach(r=>{ PULLREC[r.plan_id]=r; });
+}
+const ACTIVE=["Draft","Warehouse","Returned to Engineering","Pushed","Returned",RESCHED];
+const NOT_ACTIVE=`plan_status.not.in.(${ACTIVE.map(x=>`"${x}"`).join(",")}),odoo_state.in.(done,cancel)`;
+// the suffix retires snapshots saved by the version with the gap in it, which
+// would otherwise keep hiding those plans on every refresh
+const SNAP_KEY="nlc-plans-snap-v2-"+LIST_COLS.length;
 let SNAP_T=null;   // ISO time the local snapshot is valid to
 function saveSnap(){
   try{
@@ -1405,7 +1429,7 @@ async function fetchPlans(statuses, liveOnly, historyOnly){
       .range(from, from+B-1);
     if(statuses) q=q.in("plan_status",statuses);
     if(liveOnly) q=q.or("odoo_state.is.null,odoo_state.not.in.(done,cancel)");
-    if(historyOnly) q=q.in("odoo_state",["done","cancel"]);
+    if(historyOnly) q=q.or(NOT_ACTIVE);
     const { data, error }=await q;
     if(error) throw error;
     return data||[];
@@ -1430,6 +1454,7 @@ async function load(){
     if(snap){
       // warm path: paint the snapshot instantly, then merge only changes
       PLANS=snap.rows; SNAP_T=snap.t; draw();
+      loadPullable().then(()=>draw());
       loadAttCounts().then(()=>draw());
       loadPrices().then(()=>draw());
       const changed=await applyDelta();
@@ -1439,9 +1464,10 @@ async function load(){
       // shipped/cancelled complement (never the same rows twice)
       const t0=new Date().toISOString();
       let active;
-      try{ active=await fetchPlans(["Draft","Warehouse","Returned to Engineering","Pushed","Returned",RESCHED], true); }
-      catch(e){ active=await fetchPlans(["Draft","Warehouse","Returned to Engineering","Pushed","Returned",RESCHED]); }
+      try{ active=await fetchPlans(ACTIVE, true); }
+      catch(e){ active=await fetchPlans(ACTIVE); }
       PLANS=active; draw();
+      loadPullable().then(()=>draw());
       loadAttCounts().then(()=>draw());
       loadPrices().then(()=>draw());
       let rest;
@@ -3149,6 +3175,13 @@ async function planModal(pLite){
         ${p.warehouse_note?`<div class="m" style="margin-top:6px">${esc(p.warehouse_note)}</div>`:""}
         <div class="m" style="margin-top:6px;color:var(--muted)">${esc(p.warehouse_actioned_by||"")}${p.warehouse_actioned_at?" \u00b7 "+esc(String(p.warehouse_actioned_at).slice(0,16).replace("T"," ")):""}</div>
       </div>`:""}
+      ${p&&p.plan_status==="Accepted"&&may("planning","edit")?`<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+        ${PULLABLE.has(p.id)
+          ? `<button class="btn orange" id="p-pull">Pull back to planning</button>
+             <input id="p-pullwhy" placeholder="Reason, optional" style="min-width:220px;flex:1">
+             <span class="m" style="width:100%;color:var(--muted)">Nothing has been logged against ${esc((PULLREC[p.id]||{}).serial||"this order")} yet, so it can be taken back and rescheduled.</span>`
+          : `<span class="m" style="color:var(--muted)">This order has been started in the console, so it cannot be pulled back from here. Assembly returns it with Return to planning on the record.</span>`}
+      </div>`:""}
       ${canEdit?`<div style="display:flex;gap:10px;flex-wrap:wrap">
         <button class="btn primary" id="p-save">${p?"Save plan":"Create plan"}</button>
         ${p?`${(p.record_kind==="Non-Production")
@@ -3192,10 +3225,36 @@ async function planModal(pLite){
     if(error){ pmsg(error.message); return; }
     p=data; banner("Fabrication stage updated.",true); close(); await load();
   };
+  const pullBtn=bg.querySelector("#p-pull");
+  if(pullBtn) pullBtn.onclick=async()=>{
+    const rec=PULLREC[p.id]||{};
+    const whyEl=bg.querySelector("#p-pullwhy");
+    const reason=whyEl?whyEl.value.trim():"";
+    const ok=await appConfirm("Pull this order back to planning",
+      `<b>${esc(rec.serial||p.odoo_so||"This order")}</b> goes back to the planners as Returned, and leaves the console.`+
+      `<br><br>Nothing has been logged against it, so no work is lost. If somebody starts it in the meantime this will be refused, and the database decides that, not the page.`+
+      (reason?`<br><br>Reason: <b>${esc(reason)}</b>`:""),
+      "Pull it back","warn");
+    if(!ok) return;
+    pullBtn.disabled=true; pullBtn.textContent="Pulling back\u2026"; busy(true);
+    const { error }=await db.rpc("pull_back_to_planning",{ p_plan_id:p.id, p_reason:reason||null });
+    busy(false);
+    if(error){
+      pullBtn.disabled=false; pullBtn.textContent="Pull back to planning";
+      return pmsg(/could not find the function/i.test(error.message||"")
+        ? "This needs batch67.sql, which has not been run yet."
+        : error.message);
+    }
+    banner("Pulled back to planning as Returned. Revise it and send it to engineering when it is ready.",true);
+    close(); await load();
+  };
   if(!canEdit){
     bg.querySelectorAll("input,select").forEach(el=>el.disabled=true);
     const fs=bg.querySelector("#p-fabstage");
     if(fs && may("fabrication","edit")) fs.disabled=false;
+    // an accepted plan is read only, which is exactly when pulling it back is
+    // the thing you want to do, so the reason box stays usable
+    const pw=bg.querySelector("#p-pullwhy"); if(pw) pw.disabled=false;
     return;
   }
 
@@ -3633,7 +3692,8 @@ function nlcmSetup(){
 })();
 
 
-const NLC_BUILD = "2026-12-07 10:55";
+
+const NLC_BUILD = "2026-12-08 13:10";
 /* Baked into the file at export, unlike APP_VERSION which comes from the
    app_releases table and therefore reads the same before and after an
    upload. This is how you tell which build a browser actually has. */
