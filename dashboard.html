@@ -360,6 +360,7 @@ const PAL=["#24275E","#F6851F","#3457b2","#1f9d63","#c0392b","#8e44ad","#c9820b"
 const esc=s=>(s==null?"":String(s)).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const fmt=n=>(n==null?"0":Number(n).toLocaleString());
 let SESSION=null, DATA=null, RANGE={from:"",to:""};
+let PROG=null, PROGERR=null;
 let DAILY=null, DAILYERR=null, TOTALS=null, MOSUM=null;
 let QR=null, QRERR=null;
 // Status colours, not categorical ones: these encode state, not identity.
@@ -421,11 +422,16 @@ function renderShell(){
       <p class="sub" id="qrNote" style="margin-top:10px"></p>
       <div class="grid" id="qrGrid"></div>
 
-      <h1 style="margin-top:34px">Quantity produced</h1>
-      <p class="sub">Counted from worker entries at the final assembly stage, on the day the work was done. A job built up over three days shows on all three, not only on the day it was closed.</p>
+      <h1 style="margin-top:34px">What was made</h1>
+      <p class="sub">Worker entries at the final assembly stage, counted on the day the work was done. A job built up over three days shows on all three, not only on the day it was closed. There is no percentage here, because a day has no plan of its own.</p>
       <div class="stats" id="qtyStats"></div>
       <p class="sub" id="qtyNote" style="margin-top:10px"></p>
       <div class="card full" id="qtyCard" style="margin-top:14px"></div>
+
+      <h1 style="margin-top:34px">How far the orders have got</h1>
+      <p class="sub">The orders due in this range, against everything ever logged against them. An order built over three weeks counts all of its output here, not only the part that fell inside the dates, so the percentage means what it says.</p>
+      <div class="stats" id="progStats"></div>
+      <p class="sub" id="progNote" style="margin-top:10px"></p>
 
       <div id="valSection" hidden style="display:none">
         <h1 style="margin-top:34px">Production value</h1>
@@ -446,7 +452,7 @@ function renderShell(){
 async function load(){
   document.getElementById("grid").innerHTML=`<div class="card full"><div class="spinner"></div></div>`;
   document.getElementById("stats").innerHTML="";
-  const [{ data, error }, qrRes, valRes, dayRes, totRes, moRes]=await Promise.all([
+  const [{ data, error }, qrRes, valRes, dayRes, totRes, moRes, progRes]=await Promise.all([
     db.rpc("dashboard_data",{ p_from:RANGE.from||null, p_to:RANGE.to||null }),
     db.rpc("qr_compliance_summary",{ p_from:RANGE.from||null, p_to:RANGE.to||null }),
     /* The database decides whether this person may see value, not the page.
@@ -456,11 +462,14 @@ async function load(){
     db.rpc("production_value",{ p_from:RANGE.from||null, p_to:RANGE.to||null }),
     db.rpc("production_daily",{ p_from:RANGE.from||null, p_to:RANGE.to||null }),
     db.rpc("production_totals",{ p_from:RANGE.from||null, p_to:RANGE.to||null }).then(r=>r,()=>({data:null})),
-    db.rpc("mo_created_summary",{ p_from:RANGE.from||null, p_to:RANGE.to||null }).then(r=>r,()=>({data:null}))
+    db.rpc("mo_created_summary",{ p_from:RANGE.from||null, p_to:RANGE.to||null }).then(r=>r,()=>({data:null})),
+    db.rpc("order_progress",{ p_from:RANGE.from||null, p_to:RANGE.to||null }).then(r=>r,()=>({data:null}))
   ]);
   DAILY = (dayRes && !dayRes.error) ? (dayRes.data||[]) : null;
   TOTALS = (totRes && !totRes.error && totRes.data && totRes.data[0]) ? totRes.data[0] : null;
   MOSUM  = (moRes  && !moRes.error  && moRes.data  && moRes.data[0])  ? moRes.data[0]  : null;
+  PROG   = (progRes && !progRes.error && progRes.data && progRes.data[0]) ? progRes.data[0] : null;
+  PROGERR = progRes && progRes.error ? String(progRes.error.message||"") : null;
   DAILYERR = dayRes && dayRes.error ? String(dayRes.error.message||"") : null;
   VAL = (valRes && !valRes.error) ? (valRes.data||[]) : null;
   /* A refusal and a missing function look identical from here, and silence
@@ -485,7 +494,7 @@ async function load(){
   // rest of the page with it, which is how a missing deployment step ends up
   // looking like a blank dashboard.
   DATA=data;
-  [["stats",renderStats],["QR",renderQr],["quantity",renderQty],
+  [["stats",renderStats],["QR",renderQr],["quantity",renderQty],["progress",renderProgress],
    ["value",renderValue],["charts",renderCharts]].forEach(([name,fn])=>{
     try{ fn(); }catch(e){ try{ console.log(name+" section failed:", e); }catch(_){} }
   });
@@ -495,6 +504,48 @@ async function load(){
    console report shows. Deliberately separate from dashboard_data, whose units
    figure is attributed to the record completion date and therefore piles a
    multi day job onto its last day. */
+/* How far the orders due in this range have got. The only comparison here is
+   between two figures about the same orders, which is why the percentage is
+   meaningful: planned against everything ever logged against them.
+   An order planned for 2,000 and built across three weeks reads 2,000 planned
+   and whatever has been made of it, in every range its due date falls in. Its
+   daily output lives in the section above, where it belongs. */
+function renderProgress(){
+  const stats=document.getElementById("progStats");
+  const note=document.getElementById("progNote");
+  if(!stats) return;
+  if(!PROG){
+    stats.innerHTML="";
+    const missing=/function|does not exist|schema cache/i.test(PROGERR||"");
+    note.textContent = missing
+      ? "Run batch68.sql in Supabase to turn this section on."
+      : (PROGERR ? "Could not load it: "+PROGERR : "");
+    return;
+  }
+  const cell=(v,l,t)=>`<div class="stat"${t?` title="${esc(t)}"`:""}><b>${v}</b><span>${esc(l)}</span></div>`;
+  const planned=Number(PROG.planned_qty||0);
+  const total=Number(PROG.produced_total||0);
+  const inR=Number(PROG.produced_in_range||0);
+  const pct=planned?Math.round(total/planned*100):null;
+  stats.innerHTML=
+    cell(fmt(PROG.records),"Orders due","Records whose production date falls in this range")+
+    cell(fmt(planned),"Planned pieces","What those orders were planned to make")+
+    cell(fmt(total),"Made so far","Everything logged against those orders, whenever the work was done")+
+    (pct==null?"":cell(pct+"%","Of planned made",
+      "Made so far against planned, for these orders. It can pass 100% when more was made than planned."))+
+    cell(fmt(PROG.fully_made),"Fully made","Logged output has reached the planned quantity")+
+    cell(fmt(PROG.part_made),"Part made")+
+    cell(fmt(PROG.not_started),"Not started","Nothing logged against them at all")+
+    (MOSUM?cell(fmt(MOSUM.missing),"Without an MO in Odoo",
+      `${fmt(MOSUM.created)} of ${fmt(MOSUM.records)} records in this range have the MO created box ticked`):"");
+
+  const bits=[];
+  if(total>inR) bits.push(`${fmt(total-inR)} of those ${fmt(total)} pieces were made outside these dates, on orders due inside them.`);
+  if(Number(PROG.over_made)) bits.push(`${fmt(PROG.over_made)} order${PROG.over_made==1?" has":"s have"} more logged than planned, which is worth a look.`);
+  if(Number(PROG.not_started)) bits.push(`${fmt(PROG.not_started)} of them ${PROG.not_started==1?"has":"have"} nothing logged yet.`);
+  note.textContent=bits.join(" ");
+}
+
 function renderQty(){
   const stats=document.getElementById("qtyStats");
   const note=document.getElementById("qtyNote");
@@ -521,31 +572,23 @@ function renderQty(){
     : rows.reduce((a,r)=>a+Number(r.minutes||0),0);
   const best=rows.reduce((a,r)=>Number(r.produced_qty||0)>Number(a?.produced_qty||0)?r:a, null);
   const cell=(v,l,t)=>`<div class="stat"${t?` title="${t}"`:""}><b>${v}</b><span>${l}</span></div>`;
-  const planned=TOTALS?Number(TOTALS.planned_qty||0):null;
-  const pct=planned?Math.round(q/planned*100):null;
+  /* No planned figure and no percentage in this section. Planned counts the
+     orders due in the range, produced counts the work done in it, and dividing
+     one by the other produced 44450% on a range with two pieces due and a long
+     order being finished. The orders have their own section below, where the
+     comparison is between two figures about the same orders. */
   stats.innerHTML=
-    (planned!=null?cell(fmt(planned),"Planned pieces",
-      "Sum of the planned quantity on records whose production date falls in this range"):"")+
-    cell(fmt(q),"Produced pieces","From worker entries at the final assembly stage, on the day the work was logged")+
-    (pct!=null?cell(pct+"%","Of planned produced"):"")+
+    cell(fmt(q),"Produced pieces","From worker entries at the final assembly stage, counted on the day the work was logged")+
     cell(fmt(rows.length),"Days with output")+
     cell(rows.length?fmt(Math.round(q/rows.length)):"0","Average per day")+
     cell(best?fmt(best.produced_qty):"0","Best day")+
-    cell(m?(q/(m/60)).toFixed(1):"0","Per labour hour")+
-    (MOSUM?cell(fmt(MOSUM.missing),"Without an MO in Odoo",
-      `${fmt(MOSUM.created)} of ${fmt(MOSUM.records)} records in this range have the MO created box ticked`):"");
+    cell(m?(q/(m/60)).toFixed(1):"0","Per labour hour");
 
   // the two are counted on different days, and a reader comparing them
   // deserves to be told that rather than left to work it out
   const bits=[];
   if(best) bits.push(`Best day was ${best.day}.`);
-  if(TOTALS){
-    bits.push(`Planned counts records due in this range. Produced counts work logged in it, so a long order shows its full planned quantity in the period it is due and its output across the periods it was made in.`);
-    const r=Number(TOTALS.records||0), w=Number(TOTALS.records_with_qty||0);
-    if(r && w<r) bits.push(`${fmt(r-w)} of ${fmt(r)} records in this range have nothing logged against them yet.`);
-  } else if(!rows.length){
-    bits.push("No worker entries fall in this range.");
-  }
+  if(!rows.length) bits.push("No worker entries fall in this range.");
   note.textContent = bits.join(" ");
 
   if(!rows.length){ card.innerHTML=`<div class="empty">Nothing produced in this range.</div>`; return; }
@@ -1335,7 +1378,7 @@ function nlcmSetup(){
 
 
 
-const NLC_BUILD = "2026-12-07 18:50";
+const NLC_BUILD = "2026-12-09 10:40";
 /* Baked into the file at export, unlike APP_VERSION which comes from the
    app_releases table and therefore reads the same before and after an
    upload. This is how you tell which build a browser actually has. */
