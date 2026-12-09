@@ -3183,7 +3183,7 @@ async function renderReport(){
         <button data-t="daily" class="${RPTAB==="daily"?"on":""}">By day</button>
         <button data-t="week"  class="${RPTAB==="week"?"on":""}">By week</button>
         <button data-t="att"   class="${RPTAB==="att"?"on":""}">Attendance</button>
-        <button data-t="plan"  class="${RPTAB==="plan"?"on":""}" title="Of the orders planned for these weeks, how much was made in the week it was planned for">Against plan</button>
+        <button data-t="plan"  class="${RPTAB==="plan"?"on":""}" title="Every worker entry in the range, with the week its order was planned for beside it">Against plan</button>
         <button data-t="entries" class="${RPTAB==="entries"?"on":""}" title="Every worker entry in the range, which is what every other figure here is derived from">Entries</button>
       </div>
       <div class="field" style="max-width:170px"><label>From</label><input id="rp-from" type="date" value="${esc(RPFROM)}"></div>
@@ -3212,13 +3212,13 @@ async function drawReport(){
   const body=document.getElementById("rpBody");
   body.innerHTML=`<div class="spinner"></div>`;
   const args={ p_from:RPFROM||null, p_to:RPTO||null };
-  const [dR,aR,wR,mR,adhR,offR,entR,encR]=await Promise.all([
+  const [dR,aR,wR,mR,adhR,sumR,entR,encR]=await Promise.all([
     db.rpc("production_daily",args),
     db.rpc("production_attendance",args),
     db.rpc("production_day_workers",args).then(r=>r,()=>({data:null})),
     db.rpc("pts_counting_mode").then(r=>r,()=>({data:null})),
-    db.rpc("week_adherence",args).then(r=>r,e=>({data:null,error:e})),
-    db.rpc("off_week_records",args).then(r=>r,e=>({data:null,error:e})),
+    db.rpc("entry_adherence",args).then(r=>r,e=>({data:null,error:e})),
+    db.rpc("entry_adherence_summary",args).then(r=>r,e=>({data:null,error:e})),
     db.rpc("production_entries",args).then(r=>r,e=>({data:null,error:e})),
     db.rpc("production_entries_count",args).then(r=>r,e=>({data:null,error:e}))
   ]);
@@ -3231,9 +3231,10 @@ async function drawReport(){
   }
   RPDATA={ daily:dR.data||[], att:aR.data||[],
            byDay:Object.fromEntries(((wR&&wR.data)||[]).map(x=>[x.day,x])),
-           adh:(adhR&&!adhR.error&&adhR.data&&adhR.data[0])?adhR.data[0]:null,
-           off:(offR&&!offR.error)?(offR.data||[]):[],
-           adhErr:(adhR&&adhR.error)?String(adhR.error.message||""):null,
+           adhRows:(adhR&&!adhR.error)?(adhR.data||[]):[],
+           adhSum:(sumR&&!sumR.error&&sumR.data&&sumR.data[0])?sumR.data[0]:null,
+           adhErr:(adhR&&adhR.error)?String(adhR.error.message||"")
+                  :((sumR&&sumR.error)?String(sumR.error.message||""):null),
            ent:(entR&&!entR.error)?(entR.data||[]):[],
            entCount:(encR&&!encR.error&&encR.data&&encR.data[0])?encR.data[0]:null,
            entErr:(entR&&entR.error)?String(entR.error.message||""):null };
@@ -3257,6 +3258,7 @@ async function drawReport(){
   body.innerHTML=warn+(RPTAB==="att"?attHtml():RPTAB==="plan"?planHtml()
     :RPTAB==="entries"?entriesHtml():RPTAB==="week"?weekHtml():dailyHtml());
   if(RPTAB==="entries") wireEntries();
+  if(RPTAB==="plan") wirePlan();
   const x=document.getElementById("rp-xls");
   if(x) x.onclick=exportReport;
 }
@@ -3448,55 +3450,104 @@ function wireEntries(){
     document.getElementById("rpBody").innerHTML=entriesHtml(); wireEntries(); };
 }
 
+let PLANQ="", PLANONLY="";
 function planHtml(){
-  const a=RPDATA.adh;
-  if(!a){
-    const missing=/function|does not exist|schema cache/i.test(RPDATA.adhErr||"");
+  const err=RPDATA.adhErr;
+  if(err){
+    const missing=/function|does not exist|schema cache/i.test(err);
     return RPSTYLE+`<div class="card"><div class="empty">${missing
-      ? "Run batch70.sql in Supabase to turn this view on."
-      : "Could not load it: "+esc(RPDATA.adhErr||"no data")}</div></div>`;
+      ? "Run batch75.sql in Supabase to turn this view on."
+      : "Could not load it: "+esc(err)}</div></div>`;
   }
-  const withWork=Number(a.records_with_work||0);
-  const outside=Number(a.any_outside||0);
-  const onTime=Number(a.on_time||0);
-  const pct=withWork?Math.round(onTime/withWork*100):null;
-  const qIn=Number(a.qty_in_week||0), qOut=Number(a.qty_outside||0);
-  const qPct=(qIn+qOut)?Math.round(qIn/(qIn+qOut)*100):null;
-  const off=RPDATA.off||[];
+  const all=RPDATA.adhRows||[], a=RPDATA.adhSum||{};
+  const q=(PLANQ||"").toLowerCase();
+  const rows=all.filter(r=>
+    (PLANONLY===""
+      || (PLANONLY==="off"   && r.in_week===false)
+      || (PLANONLY==="late"  && Number(r.days_off)>0)
+      || (PLANONLY==="early" && Number(r.days_off)<0)
+      || (PLANONLY==="none"  && r.planned_day==null))
+    && (!q||[r.serial,r.so_number,r.customer,r.model,r.workers,r.line,r.planned_week]
+         .some(v=>String(v||"").toLowerCase().includes(q))));
+  const pct=a.pct_in_week==null?null:Number(a.pct_in_week);
+  /* The tiles are counted on the same entries the table lists, so a tile and
+     the rows under it cannot disagree. The percentage is of pieces that had a
+     planned date to be measured against; pieces with no plan get their own
+     tile rather than being counted as a miss, because nothing was promised. */
+  const tone=v=>v==null?"":v>=90?' style="color:#1f7a44"':v>=70?"":' style="color:#b3261e"';
   return RPSTYLE+`
     <div class="rp-tiles">
-      <div><b>${nfm(a.records_planned)}</b><span>orders planned in these weeks</span></div>
-      <div><b>${nfm(outside)}</b><span>produced outside their planned week</span></div>
-      <div><b>${pct==null?"\u2013":pct+"%"}</b><span>kept to the week</span></div>
-      <div><b>${nfm(qOut)}</b><span>pieces made outside the week</span></div>
-      <div><b>${qPct==null?"\u2013":qPct+"%"}</b><span>of pieces made on plan</span></div>
+      <div><b>${nfm(a.entries)}</b><span>worker entries in these dates</span></div>
+      <div><b>${nfm(a.records)}</b><span>orders worked on</span></div>
+      <div><b>${nfm(a.qty)}</b><span>pieces made</span></div>
+      <div><b>${nfm(a.qty_in_week)}</b><span>made in their planned week</span></div>
+      <div><b>${nfm(a.qty_outside)}</b><span>made outside it</span></div>
+      <div><b${tone(pct)}>${pct==null?"\u2013":pct+"%"}</b><span>of pieces on plan</span></div>
       <div><b>${a.avg_days_late==null?"\u2013":a.avg_days_late}</b><span>average days late</span></div>
       <div><b>${nfm(a.worst_days_late)}</b><span>worst, in days</span></div>
     </div>
-    <p class="hint">Weeks run Monday to Sunday. An order is counted against the week it is planned for, however late it ran, so week 48 owns an order planned for week 48 even if it was finished in week 50. ${nfm(a.records_planned-withWork)} of these have nothing logged against them at all and are not in the percentages. ${nfm(a.none_in_week)} had nothing made in their planned week. ${nfm(a.made_early)} were started before it.</p>
-    ${off.length?`
-    <div class="card"><h2>The ones that ran outside their week</h2>
-    <div class="tbl-wrap"><table><thead><tr>
-      <th style="min-width:150px">Serial</th><th>SO</th><th>Customer</th><th>Model</th>
-      <th>Planned week</th><th class="num">Planned</th>
-      <th class="num" title="Pieces made inside the planned week">In week</th>
-      <th class="num" title="Pieces made outside it">Outside</th>
-      <th class="num">First day</th><th class="num">Last day</th>
-      <th class="num" title="Days past the end of the planned week that the last piece was made">Days late</th>
+    <p class="hint">Every worker entry logged in these dates, with the week its order was planned for beside it. The dates pick entries by the day the work was done, the same as the Entries tab, so the two always show the same entries. Weeks run Monday to Sunday.${
+      Number(a.qty_no_plan)?` ${nfm(a.qty_no_plan)} pieces are on records with no planned date and are left out of the percentage.`:""}${
+      Number(a.records_outside)?` ${nfm(a.records_outside)} order${Number(a.records_outside)===1?"":"s"} had work land outside the planned week.`:""}</p>
+    <div class="toolbar" style="margin:10px 0">
+      <input id="planq" placeholder="Filter by serial, SO, customer, model, week or worker" style="min-width:300px" value="${esc(PLANQ)}">
+      <select id="planonly">
+        <option value=""${PLANONLY===""?" selected":""}>All entries</option>
+        <option value="off"${PLANONLY==="off"?" selected":""}>Outside the planned week</option>
+        <option value="late"${PLANONLY==="late"?" selected":""}>Late only</option>
+        <option value="early"${PLANONLY==="early"?" selected":""}>Early only</option>
+        <option value="none"${PLANONLY==="none"?" selected":""}>No planned date</option>
+      </select>
+      <span class="m" style="color:var(--muted)">${nfm(rows.length)} shown</span>
+    </div>
+    ${rows.length?`<div class="card"><div class="tbl-wrap"><table><thead><tr>
+      <th style="width:100px" title="The day the work was logged">Worked</th>
+      <th style="min-width:140px">Serial</th><th>SO</th><th>Customer</th><th>Model</th>
+      <th class="num">Qty</th>
+      <th class="num" title="The day this order is planned for now. A rescheduled plan shows the date it carries today.">Planned for</th>
+      <th title="Monday to Sunday, the same week the planning board uses">Planned week</th>
+      <th>Timing</th>
+      <th class="num" title="Days outside the planned week. Negative is early.">Days off</th>
+      <th style="min-width:160px">Workers</th>
+      <th>Line</th><th>Stage</th>
+      <th class="num" title="Time worked, less any breaks">Labour</th>
     </tr></thead><tbody>
-    ${off.map(r=>`<tr>
-      <td><b>${esc(r.serial||"")}</b></td><td>${esc(r.so_number||"")}</td>
-      <td>${esc(r.customer||"")}</td><td>${esc(r.model||"")}</td>
+    ${rows.map(r=>{
+      const d=r.days_off==null?null:Number(r.days_off);
+      const chip=r.planned_day==null
+        ? '<span class="chip" title="No planned date was ever recorded for this order, so there is nothing to measure it against">no plan</span>'
+        : r.in_week ? '<span class="chip" data-tone="ok">on plan</span>'
+        : d>0 ? `<span class="chip" data-tone="warn">late</span>`
+              : `<span class="chip" data-tone="warn">early</span>`;
+      return `<tr${r.counts?"":' style="opacity:.62"'}>
+      <td class="num">${esc(r.day||"")}</td>
+      <td><b>${esc(r.serial||"")}</b></td>
+      <td>${esc(r.so_number||"")}</td>
+      <td>${esc(r.customer||"")}</td>
+      <td>${esc(r.model||"")}</td>
+      <td class="num"><b>${nfm(r.qty)}</b></td>
+      <td class="num">${esc(r.planned_day||"")}</td>
       <td>${esc(r.planned_week||"")}</td>
-      <td class="num">${nfm(r.planned_qty)}</td>
-      <td class="num">${nfm(r.qty_in_week)}</td>
-      <td class="num"><b>${nfm(r.qty_outside)}</b></td>
-      <td class="num">${esc(r.first_day||"")}</td>
-      <td class="num">${esc(r.last_day||"")}</td>
-      <td class="num">${r.days_late==null?(r.days_early==null?"":"-"+r.days_early+" early"):nfm(r.days_late)}</td>
-    </tr>`).join("")}
+      <td>${chip}</td>
+      <td class="num">${d==null||d===0?"":(d>0?"+"+d:String(d))}</td>
+      <td>${esc(r.workers||"")}</td>
+      <td>${esc(r.line||"")}</td>
+      <td>${r.stage?esc(r.stage):'<span class="chip" data-tone="warn" title="An entry with no stage always counts as finished goods">no stage</span>'}</td>
+      <td class="num">${Number(r.minutes)?hhmm(r.minutes):""}</td>
+    </tr>`}).join("")}
     </tbody></table></div></div>`
-    :'<div class="card"><div class="empty">Everything planned for these weeks was made inside its own week.</div></div>'}`;
+    :`<div class="card"><div class="empty">${all.length
+       ? "No entries match that filter."
+       : "No worker entries were logged in these dates."}</div></div>`}`;
+}
+function wirePlan(){
+  const q=document.getElementById("planq");
+  if(q){ q.oninput=()=>{ PLANQ=q.value; const at=q.selectionStart;
+    document.getElementById("rpBody").innerHTML=planHtml(); wirePlan();
+    const n=document.getElementById("planq"); if(n){ n.focus(); try{ n.setSelectionRange(at,at); }catch(e){} } }; }
+  const o=document.getElementById("planonly");
+  if(o) o.onchange=()=>{ PLANONLY=o.value;
+    document.getElementById("rpBody").innerHTML=planHtml(); wirePlan(); };
 }
 
 function attHtml(){
@@ -3567,27 +3618,32 @@ function exportReport(){
 
   // the orders that ran outside their planned week, so the sheet carries the
   // same four views the screen does rather than three of them
-  if((RPDATA.off||[]).length || RPDATA.adh){
-    const ad=RPDATA.adh||{};
-    const o=[["Orders planned in these weeks", Number(ad.records_planned||0)],
-             ["Of those, anything logged against them", Number(ad.records_with_work||0)],
-             ["Made entirely inside their planned week", Number(ad.on_time||0)],
-             ["Produced outside their planned week", Number(ad.any_outside||0)],
-             ["Nothing made in the planned week at all", Number(ad.none_in_week||0)],
-             ["Pieces made inside the planned week", Number(ad.qty_in_week||0)],
+  if((RPDATA.adhRows||[]).length || RPDATA.adhSum){
+    const ad=RPDATA.adhSum||{};
+    const o=[["Worker entries in these dates", Number(ad.entries||0)],
+             ["Of those, counting as finished goods", Number(ad.counted_entries||0)],
+             ["Orders worked on", Number(ad.records||0)],
+             ["Pieces made", Number(ad.qty||0)],
+             ["Pieces made in their planned week", Number(ad.qty_in_week||0)],
              ["Pieces made outside it", Number(ad.qty_outside||0)],
+             ["Pieces on records with no planned date", Number(ad.qty_no_plan||0)],
+             ["Pieces on plan, per cent", ad.pct_in_week==null?"":Number(ad.pct_in_week)],
+             ["Orders with work outside the planned week", Number(ad.records_outside||0)],
+             ["Entries early", Number(ad.entries_early||0)],
+             ["Entries late", Number(ad.entries_late||0)],
              ["Average days late", ad.avg_days_late==null?"":Number(ad.avg_days_late)],
              ["Worst, in days", Number(ad.worst_days_late||0)],
              [],
-             ["Serial","SO","Customer","Model","Planned week","Planned qty",
-              "In week","Outside","First day","Last day","Days late","Days early"],
-             ...(RPDATA.off||[]).map(r=>[r.serial||"", r.so_number||"", r.customer||"", r.model||"",
-               r.planned_week||"", Number(r.planned_qty||0), Number(r.qty_in_week||0),
-               Number(r.qty_outside||0), r.first_day||"", r.last_day||"",
-               r.days_late==null?"":Number(r.days_late),
-               r.days_early==null?"":Number(r.days_early)])];
+             ["Worked","Serial","SO","Customer","Model","Qty","Planned for",
+              "Planned week","Timing","Days off","Workers","Line","Stage",
+              "Counts","Labour minutes"],
+             ...(RPDATA.adhRows||[]).map(r=>[r.day||"", r.serial||"", r.so_number||"",
+               r.customer||"", r.model||"", Number(r.qty||0), r.planned_day||"",
+               r.planned_week||"", r.timing||"",
+               r.days_off==null?"":Number(r.days_off), r.workers||"", r.line||"",
+               r.stage||"(no stage)", r.counts?"yes":"no", Number(r.minutes||0)])];
     XLSX.utils.book_append_sheet(wb, W(XLSX.utils.aoa_to_sheet(o),
-      [18,12,24,24,13,11,10,10,11,11,10,10]), "Against plan");
+      [12,16,12,24,24,9,12,13,12,9,22,10,16,8,13]), "Against plan");
   }
 
   // the ledger itself, which is the sheet somebody checking a figure wants
@@ -6240,7 +6296,7 @@ function nlcmSetup(){
 
 
 
-const NLC_BUILD = "2026-12-09 13:15";
+const NLC_BUILD = "2026-12-09 15:10";
 /* Baked into the file at export, unlike APP_VERSION which comes from the
    app_releases table and therefore reads the same before and after an
    upload. This is how you tell which build a browser actually has. */
