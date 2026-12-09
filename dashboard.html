@@ -361,6 +361,7 @@ const esc=s=>(s==null?"":String(s)).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;
 const fmt=n=>(n==null?"0":Number(n).toLocaleString());
 let SESSION=null, DATA=null, RANGE={from:"",to:""};
 let PROG=null, PROGERR=null;
+let CYC=null, CYCBY={}, CYCALL=null;
 let DAILY=null, DAILYERR=null, TOTALS=null, MOSUM=null;
 let QR=null, QRERR=null;
 // Status colours, not categorical ones: these encode state, not identity.
@@ -452,7 +453,7 @@ function renderShell(){
 async function load(){
   document.getElementById("grid").innerHTML=`<div class="card full"><div class="spinner"></div></div>`;
   document.getElementById("stats").innerHTML="";
-  const [{ data, error }, qrRes, valRes, dayRes, totRes, moRes, progRes]=await Promise.all([
+  const [{ data, error }, qrRes, valRes, dayRes, totRes, moRes, progRes, cycRes]=await Promise.all([
     db.rpc("dashboard_data",{ p_from:RANGE.from||null, p_to:RANGE.to||null }),
     db.rpc("qr_compliance_summary",{ p_from:RANGE.from||null, p_to:RANGE.to||null }),
     /* The database decides whether this person may see value, not the page.
@@ -463,13 +464,23 @@ async function load(){
     db.rpc("production_daily",{ p_from:RANGE.from||null, p_to:RANGE.to||null }),
     db.rpc("production_totals",{ p_from:RANGE.from||null, p_to:RANGE.to||null }).then(r=>r,()=>({data:null})),
     db.rpc("mo_created_summary",{ p_from:RANGE.from||null, p_to:RANGE.to||null }).then(r=>r,()=>({data:null})),
-    db.rpc("order_progress",{ p_from:RANGE.from||null, p_to:RANGE.to||null }).then(r=>r,()=>({data:null}))
+    db.rpc("order_progress",{ p_from:RANGE.from||null, p_to:RANGE.to||null }).then(r=>r,()=>({data:null})),
+    db.rpc("cycle_times",{ p_from:RANGE.from||null, p_to:RANGE.to||null }).then(r=>r,()=>({data:null}))
   ]);
   DAILY = (dayRes && !dayRes.error) ? (dayRes.data||[]) : null;
   TOTALS = (totRes && !totRes.error && totRes.data && totRes.data[0]) ? totRes.data[0] : null;
   MOSUM  = (moRes  && !moRes.error  && moRes.data  && moRes.data[0])  ? moRes.data[0]  : null;
   PROG   = (progRes && !progRes.error && progRes.data && progRes.data[0]) ? progRes.data[0] : null;
   PROGERR = progRes && progRes.error ? String(progRes.error.message||"") : null;
+  /* Cycle time is minutes per unit, so it is only as good as the minutes.
+     dashboard_data computes it from the clocked span, which charges break
+     time to the product, and predates the final assembly stage so it cannot
+     tell earlier work from finished goods. These rows come from the entries
+     like everything else, and can be checked against the ledger. */
+  CYC = (cycRes && !cycRes.error && Array.isArray(cycRes.data)) ? cycRes.data : null;
+  CYCBY = {};
+  (CYC||[]).forEach(r=>{ (CYCBY[r.scope]=CYCBY[r.scope]||[]).push(r); });
+  CYCALL = (CYCBY.overall&&CYCBY.overall[0])||null;
   DAILYERR = dayRes && dayRes.error ? String(dayRes.error.message||"") : null;
   VAL = (valRes && !valRes.error) ? (valRes.data||[]) : null;
   /* A refusal and a missing function look identical from here, and silence
@@ -623,7 +634,10 @@ function renderStats(){
       ? cell("\u2013","Produced","Needs batch58. Until it is run this page cannot show what was produced from worker entries.")
       : cell(fmt(prod),"Produced (worker entries)",
              "Pieces finished in the selected range, from worker entries at the final assembly stage, counted on the day the work was logged. Not the order quantity."))+
-    cell(s.avg_cycle!=null?s.avg_cycle:"0","Avg min/unit")+
+    (CYCALL&&CYCALL.min_per_unit!=null
+      ? cell(CYCALL.min_per_unit,"Avg min/unit",
+             "Worker entry minutes at the final assembly stage, net of breaks, over the pieces made. Entries with hours and no pieces are left out, because they have no cycle time to average.")
+      : cell("\u2013","Avg min/unit", CYC?"No pieces logged in this range.":"Needs batch74."))+
     cell(fmt(s.manpower),"Workers")+cell(fmt(s.lines),"Lines");
 }
 
@@ -726,7 +740,11 @@ function renderCharts(){
   make("status", doughnutCfg(d.by_status.map(x=>x.status), d.by_status.map(x=>x.records)));
   make("client", hbarCfg(d.by_client.slice(0,10).map(x=>x.customer), d.by_client.slice(0,10).map(x=>x.units), PAL[3], "Units"));
   renderModel("cyc_desc");
-  make("cycle_month", lineCfg(d.by_month.map(m=>m.month), d.by_month.map(m=>m.avg_cycle)));
+  {
+    const cm=(CYCBY.month||[]).filter(r=>r.min_per_unit!=null)
+      .slice().sort((a,b)=>String(a.label).localeCompare(String(b.label)));
+    make("cycle_month", lineCfg(cm.map(r=>r.label), cm.map(r=>Number(r.min_per_unit))));
+  }
 
   document.getElementById("sortModel").onchange=e=>renderModel(e.target.value);
   g.querySelectorAll("[data-expand]").forEach(b=>b.onclick=()=>expand(b.dataset.expand));
@@ -736,7 +754,7 @@ function renderCharts(){
 function buildMeta(){
   const d=DATA;
   META.month     ={title:"Units by month", kind:"bar", rows:d.by_month, label:"month",
-     metrics:[{key:"units",name:"Units"},{key:"avg_cycle",name:"Avg min/unit"},{key:"manpower",name:"Workers"}], color:PAL[1], sortable:false};
+     metrics:[{key:"units",name:"Units"},{key:"manpower",name:"Workers"}], color:PAL[1], sortable:false};
   META.line      ={title:"Output by line", kind:"bar", rows:d.by_line, label:"line",
      metrics:[{key:"units",name:"Units"}], color:PAL[0], sortable:true};
   META.foreman   ={title:"Output by foreman", kind:"bar", rows:d.by_foreman, label:"foreman",
@@ -745,14 +763,21 @@ function buildMeta(){
      metrics:[{key:"records",name:"Records"}], color:null, sortable:false};
   META.client    ={title:"Clients by units", kind:"hbar", rows:d.by_client, label:"customer",
      metrics:[{key:"units",name:"Units"}], color:PAL[3], sortable:true};
-  META.model     ={title:"Cycle time by item", kind:"hbar", rows:d.by_model.filter(m=>m.avg_cycle!=null), label:"model",
+  /* Both cycle charts read the entries, not dashboard_data. The shape is kept
+     so the table under each chart still works: label, avg_cycle, units. */
+  const cyc = sc => (CYCBY[sc]||[]).filter(r=>r.min_per_unit!=null)
+    .map(r=>({ label:r.label, model:r.label, month:r.label,
+               avg_cycle:Number(r.min_per_unit), units:Number(r.pieces||0) }));
+  META.model     ={title:"Cycle time by item", kind:"hbar", rows:cyc("model"), label:"model",
      metrics:[{key:"avg_cycle",name:"Min/unit"},{key:"units",name:"Units"}], color:PAL[5], sortable:true};
-  META.cycle_month={title:"Average cycle time by month", kind:"line", rows:d.by_month, label:"month",
-     metrics:[{key:"avg_cycle",name:"Min/unit"}], color:PAL[0], sortable:false};
+  META.cycle_month={title:"Average cycle time by month", kind:"line",
+     rows:cyc("month").slice().sort((a,b)=>String(a.month).localeCompare(String(b.month))),
+     label:"month", metrics:[{key:"avg_cycle",name:"Min/unit"}], color:PAL[0], sortable:false};
 }
 
 function renderModel(sort){
-  let rows=DATA.by_model.filter(m=>m.avg_cycle!=null).slice();
+  let rows=(CYCBY.model||[]).filter(r=>r.min_per_unit!=null)
+    .map(r=>({ model:r.label, avg_cycle:Number(r.min_per_unit), units:Number(r.pieces||0) }));
   if(sort==="cyc_desc") rows.sort((a,b)=>b.avg_cycle-a.avg_cycle);
   else if(sort==="cyc_asc") rows.sort((a,b)=>a.avg_cycle-b.avg_cycle);
   else rows.sort((a,b)=>b.units-a.units);
@@ -937,22 +962,28 @@ function renderOffscreen(cfg,w,h){
 
 /* ---------- narrative insights ---------- */
 function insights(){
-  const d=DATA, s=d.stats, out=[];
+  const d=DATA, s=d.stats||{}, out=[];
   const rt=(RANGE.from||RANGE.to)?`Between ${RANGE.from||"the start"} and ${RANGE.to||"today"}`:"Across all recorded production";
-  out.push(`${rt}, the floor logged ${fmt(s.records)} production record${s.records==1?"":"s"} totalling ${fmt(s.units)} units, worked by ${fmt(s.manpower)} ${s.manpower==1?"person":"people"} across ${fmt(s.lines)} line${s.lines==1?"":"s"}.`+(s.avg_cycle!=null?` The average assembly cycle was ${s.avg_cycle} minutes per unit.`:""));
-  const ln=d.by_line;
+  const madeTxt=(TOTALS&&TOTALS.produced_qty!=null)?fmt(TOTALS.produced_qty):null;
+  out.push(`${rt}, the floor logged ${fmt(s.records)} production record${s.records==1?"":"s"}`
+    +(madeTxt?` and made ${madeTxt} pieces`:"")
+    +`, worked by ${fmt(s.manpower)} ${s.manpower==1?"person":"people"} across ${fmt(s.lines)} line${s.lines==1?"":"s"}.`
+    +((CYCALL&&CYCALL.min_per_unit!=null)?` The average assembly cycle was ${CYCALL.min_per_unit} minutes per unit, net of breaks.`:""));
+  const ln=(d.by_line||[]);
   if(ln.length){ const top=ln[0], low=ln[ln.length-1];
     out.push(`Output was highest on ${top.line} at ${fmt(top.units)} units`+(ln.length>1?`, and lowest on ${low.line} at ${fmt(low.units)} units.`:".")); }
-  const fm=d.by_foreman.filter(f=>f.foreman!=="Unassigned");
+  const fm=(d.by_foreman||[]).filter(f=>f.foreman!=="Unassigned");
   if(fm.length) out.push(`${fm[0].foreman} led output among foremen with ${fmt(fm[0].units)} units.`);
-  const cl=d.by_client.filter(c=>c.customer!=="Unspecified");
+  const cl=(d.by_client||[]).filter(c=>c.customer!=="Unspecified");
   if(cl.length){ const share=s.units?Math.round(cl[0].units/s.units*100):0;
     out.push(`${cl[0].customer} was the largest customer by volume at ${fmt(cl[0].units)} units`+(share?` (${share}% of the total).`:".")); }
-  const mdl=d.by_model.filter(m=>m.avg_cycle!=null).sort((a,b)=>b.avg_cycle-a.avg_cycle);
-  if(mdl.length>1) out.push(`On cycle time, ${mdl[0].model} was the most time-intensive item at ${mdl[0].avg_cycle} min/unit, while ${mdl[mdl.length-1].model} was the quickest at ${mdl[mdl.length-1].avg_cycle} min/unit.`);
+  const mdl=(CYCBY.model||[]).filter(r=>r.min_per_unit!=null)
+    .map(r=>({model:r.label, avg_cycle:Number(r.min_per_unit)}))
+    .sort((a,b)=>b.avg_cycle-a.avg_cycle);
+  if(mdl.length>1) out.push(`On cycle time, ${mdl[0].model} was the most time-intensive item at ${mdl[0].avg_cycle} min/unit, while ${mdl[mdl.length-1].model} was the quickest at ${mdl[mdl.length-1].avg_cycle} min/unit. Cycle time is worker entry minutes net of breaks, over the pieces made.`);
   const lt=(d.by_light_type||[]).filter(x=>x.light_type!=="Unspecified");
-  if(lt.length) out.push(`By light type, ${lt[0].light_type} carried the most volume at ${fmt(lt[0].units)} units`+(lt[0].avg_cycle!=null?`, averaging ${lt[0].avg_cycle} min/unit.`:"."));
-  const st=d.by_status, tot=st.reduce((a,x)=>a+x.records,0);
+  if(lt.length) out.push(`By light type, ${lt[0].light_type} carried the most volume at ${fmt(lt[0].units)} units.`);
+  const st=(d.by_status||[]), tot=st.reduce((a,x)=>a+x.records,0);
   if(tot){ const done=(st.find(x=>/complete|closed/i.test(x.status))||{}).records||0;
     const open=(st.find(x=>/open/i.test(x.status))||{}).records||0;
     out.push(`By status, ${Math.round(done/tot*100)}% of records are completed and ${Math.round(open/tot*100)}% remain open.`); }
@@ -966,7 +997,7 @@ function insights(){
     if(wl.length>1){ const worst=wl.reduce((a,b)=>a.rate<b.rate?a:b);
       out.push(`${worst.key} had the lowest confirmation rate among lines at ${worst.rate}% of ${fmt(worst.total)} records.`); }
   }
-  const bm=d.by_month;
+  const bm=(d.by_month||[]);
   if(bm.length>1){ const f=bm[0], l=bm[bm.length-1];
     const dir=l.units>f.units?"risen":l.units<f.units?"fallen":"held steady";
     out.push(`Monthly output has ${dir} over the period, from ${fmt(f.units)} units in ${f.month} to ${fmt(l.units)} units in ${l.month}.`); }
@@ -1027,8 +1058,8 @@ async function exportReport(){
       <div class="r">${esc(rangeTxt)}<br>Generated ${new Date().toLocaleDateString()}</div></div>
     <div class="digest">
       <div class="s"><b>${fmt(s.records)}</b><span>Records</span></div>
-      <div class="s"><b>${fmt(s.units)}</b><span>Units</span></div>
-      <div class="s"><b>${s.avg_cycle!=null?s.avg_cycle:"0"}</b><span>Avg min/unit</span></div>
+      <div class="s"><b>${(TOTALS&&TOTALS.produced_qty!=null)?fmt(TOTALS.produced_qty):fmt(s.units)}</b><span>Pieces made</span></div>
+      <div class="s"><b>${(CYCALL&&CYCALL.min_per_unit!=null)?CYCALL.min_per_unit:"\u2013"}</b><span>Avg min/unit</span></div>
       <div class="s"><b>${fmt(s.manpower)}</b><span>Workers</span></div>
       <div class="s"><b>${fmt(s.lines)}</b><span>Lines</span></div>
     </div>
@@ -1378,7 +1409,7 @@ function nlcmSetup(){
 
 
 
-const NLC_BUILD = "2026-12-09 10:40";
+const NLC_BUILD = "2026-12-09 14:05";
 /* Baked into the file at export, unlike APP_VERSION which comes from the
    app_releases table and therefore reads the same before and after an
    upload. This is how you tell which build a browser actually has. */
