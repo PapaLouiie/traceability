@@ -3104,6 +3104,7 @@ async function renderReport(){
         <button data-t="week"  class="${RPTAB==="week"?"on":""}">By week</button>
         <button data-t="att"   class="${RPTAB==="att"?"on":""}">Attendance</button>
         <button data-t="plan"  class="${RPTAB==="plan"?"on":""}" title="Of the orders planned for these weeks, how much was made in the week it was planned for">Against plan</button>
+        <button data-t="entries" class="${RPTAB==="entries"?"on":""}" title="Every worker entry in the range, which is what every other figure here is derived from">Entries</button>
       </div>
       <div class="field" style="max-width:170px"><label>From</label><input id="rp-from" type="date" value="${esc(RPFROM)}"></div>
       <div class="field" style="max-width:170px"><label>To</label><input id="rp-to" type="date" value="${esc(RPTO)}"></div>
@@ -3131,13 +3132,15 @@ async function drawReport(){
   const body=document.getElementById("rpBody");
   body.innerHTML=`<div class="spinner"></div>`;
   const args={ p_from:RPFROM||null, p_to:RPTO||null };
-  const [dR,aR,wR,mR,adhR,offR]=await Promise.all([
+  const [dR,aR,wR,mR,adhR,offR,entR,encR]=await Promise.all([
     db.rpc("production_daily",args),
     db.rpc("production_attendance",args),
     db.rpc("production_day_workers",args).then(r=>r,()=>({data:null})),
     db.rpc("pts_counting_mode").then(r=>r,()=>({data:null})),
     db.rpc("week_adherence",args).then(r=>r,e=>({data:null,error:e})),
-    db.rpc("off_week_records",args).then(r=>r,e=>({data:null,error:e}))
+    db.rpc("off_week_records",args).then(r=>r,e=>({data:null,error:e})),
+    db.rpc("production_entries",args).then(r=>r,e=>({data:null,error:e})),
+    db.rpc("production_entries_count",args).then(r=>r,e=>({data:null,error:e}))
   ]);
   if(dR.error){
     const missing=/function|does not exist|schema cache/i.test(dR.error.message||"");
@@ -3150,7 +3153,10 @@ async function drawReport(){
            byDay:Object.fromEntries(((wR&&wR.data)||[]).map(x=>[x.day,x])),
            adh:(adhR&&!adhR.error&&adhR.data&&adhR.data[0])?adhR.data[0]:null,
            off:(offR&&!offR.error)?(offR.data||[]):[],
-           adhErr:(adhR&&adhR.error)?String(adhR.error.message||""):null };
+           adhErr:(adhR&&adhR.error)?String(adhR.error.message||""):null,
+           ent:(entR&&!entR.error)?(entR.data||[]):[],
+           entCount:(encR&&!encR.error&&encR.data&&encR.data[0])?encR.data[0]:null,
+           entErr:(entR&&entR.error)?String(entR.error.message||""):null };
   // said from what the database reports rather than from what the stage list
   // looks like, because the two disagreeing is the whole problem
   const mode=(mR&&mR.data&&mR.data[0])||null;
@@ -3168,7 +3174,9 @@ async function drawReport(){
   } else if(mode && mode.final_stage && Number(mode.mixed_records)>0){
     warn=`<div class="banner show warn">An entry with no stage always counts as finished goods, which is right for entries made before stages existed. ${nfm(mode.mixed_records)} record${Number(mode.mixed_records)===1?" carries":"s carry"} both a blank entry and a ${esc(mode.final_stage)} entry, so both are counted. If those are the same pieces logged twice, ${nfm(mode.mixed_blank_qty)} pieces are being counted twice. Giving the blank entries their real stage fixes it.</div>`;
   }
-  body.innerHTML=warn+(RPTAB==="att"?attHtml():RPTAB==="plan"?planHtml():RPTAB==="week"?weekHtml():dailyHtml());
+  body.innerHTML=warn+(RPTAB==="att"?attHtml():RPTAB==="plan"?planHtml()
+    :RPTAB==="entries"?entriesHtml():RPTAB==="week"?weekHtml():dailyHtml());
+  if(RPTAB==="entries") wireEntries();
   const x=document.getElementById("rp-xls");
   if(x) x.onclick=exportReport;
 }
@@ -3284,6 +3292,79 @@ function weekHtml(){
    This is scoped by the PLANNED week, not by when the work happened, because
    the question is about the plan holding. An order planned for week 48 and
    finished in week 50 belongs to week 48's adherence however late it ran. */
+/* Every entry in the range, counted or not. This is the ledger the daily and
+   weekly figures are derived from, so when a number looks wrong this is where
+   it is checked. The planned week is no use as a basis for daily output when
+   work habitually happens outside it; an entry carries its own day and does
+   not have that problem.
+   Entries at an earlier stage are shown too, marked as not counted. They are
+   real work and leaving them out would make the ledger disagree with the
+   hours and the attendance. */
+let ENTQ="", ENTONLY=false;
+function entriesHtml(){
+  const err=RPDATA.entErr;
+  if(err){
+    const missing=/function|does not exist|schema cache/i.test(err);
+    return RPSTYLE+`<div class="card"><div class="empty">${missing
+      ? "Run batch72.sql in Supabase to turn this view on."
+      : "Could not load the entries: "+esc(err)}</div></div>`;
+  }
+  const all=RPDATA.ent||[];
+  const c=RPDATA.entCount||{};
+  const q=(ENTQ||"").toLowerCase();
+  const rows=all.filter(r=>(!ENTONLY||r.counts)&&(!q||
+    [r.serial,r.so_number,r.customer,r.model,r.stage,r.workers,r.line,r.conveyor]
+      .some(v=>String(v||"").toLowerCase().includes(q))));
+  const capped=Number(c.entries||0)>all.length;
+  return RPSTYLE+`
+    <div class="rp-tiles">
+      <div><b>${nfm(c.entries)}</b><span>entries</span></div>
+      <div><b>${nfm(c.counted)}</b><span>count as finished goods</span></div>
+      <div><b>${nfm(c.counted_qty)}</b><span>pieces counted</span></div>
+      <div><b>${nfm(Number(c.qty||0)-Number(c.counted_qty||0))}</b><span>pieces at other stages</span></div>
+    </div>
+    <p class="hint">Every entry logged in this range, whatever stage it is at. Pieces counted is the figure every other produced number on this screen is built from. An entry at an earlier stage is real work and real hours, it is simply not finished goods.${capped?` Showing the first ${nfm(all.length)} of ${nfm(c.entries)}; narrow the dates to see the rest.`:""}</p>
+    <div class="toolbar" style="margin:10px 0">
+      <input id="entq" placeholder="Filter by serial, SO, customer, stage or worker" style="min-width:300px" value="${esc(ENTQ)}">
+      <label class="radio"><input type="checkbox" id="entonly" ${ENTONLY?"checked":""}> Only the ones that count</label>
+      <span class="m" style="color:var(--muted)">${nfm(rows.length)} shown</span>
+    </div>
+    ${rows.length?`<div class="card"><div class="tbl-wrap"><table><thead><tr>
+      <th style="width:100px">Day</th><th style="min-width:140px">Serial</th><th>SO</th>
+      <th>Customer</th><th>Model</th><th>Line</th><th>Stage</th>
+      <th class="num">Qty</th><th class="num">Counts</th>
+      <th style="min-width:160px">Workers</th><th class="num">Labour</th>
+      <th class="num">In</th><th class="num">Out</th><th>Remarks</th>
+    </tr></thead><tbody>
+    ${rows.map(r=>`<tr${r.counts?"":' style="opacity:.62"'}>
+      <td class="num">${esc(r.day||"")}</td>
+      <td><b>${esc(r.serial||"")}</b></td>
+      <td>${esc(r.so_number||"")}</td>
+      <td>${esc(r.customer||"")}</td>
+      <td>${esc(r.model||"")}</td>
+      <td>${esc(r.line||r.conveyor||"")}</td>
+      <td>${r.stage?esc(r.stage):'<span class="chip" data-tone="warn" title="An entry with no stage always counts as finished goods">no stage</span>'}</td>
+      <td class="num"><b>${nfm(r.qty)}</b></td>
+      <td class="num">${r.counts?'<span class="chip" data-tone="ok">yes</span>':'<span class="chip">no</span>'}</td>
+      <td>${esc(r.workers||"")}</td>
+      <td class="num">${Number(r.minutes)?hhmm(r.minutes):""}</td>
+      <td class="num">${esc(String(r.start_time||"").slice(0,5))}</td>
+      <td class="num">${esc(String(r.finish_time||"").slice(0,5))}</td>
+      <td>${esc(r.remarks||"")}</td>
+    </tr>`).join("")}
+    </tbody></table></div></div>`
+    :'<div class="card"><div class="empty">No entries match.</div></div>'}`;
+}
+function wireEntries(){
+  const q=document.getElementById("entq");
+  if(q){ q.oninput=()=>{ ENTQ=q.value; const at=q.selectionStart;
+    document.getElementById("rpBody").innerHTML=entriesHtml(); wireEntries();
+    const n=document.getElementById("entq"); if(n){ n.focus(); try{ n.setSelectionRange(at,at); }catch(e){} } }; }
+  const o=document.getElementById("entonly");
+  if(o) o.onchange=()=>{ ENTONLY=o.checked;
+    document.getElementById("rpBody").innerHTML=entriesHtml(); wireEntries(); };
+}
+
 function planHtml(){
   const a=RPDATA.adh;
   if(!a){
@@ -3424,6 +3505,18 @@ function exportReport(){
                r.days_early==null?"":Number(r.days_early)])];
     XLSX.utils.book_append_sheet(wb, W(XLSX.utils.aoa_to_sheet(o),
       [18,12,24,24,13,11,10,10,11,11,10,10]), "Against plan");
+  }
+
+  // the ledger itself, which is the sheet somebody checking a figure wants
+  if((RPDATA.ent||[]).length){
+    const e=[["Day","Serial","SO","Customer","Model","Line","Stage","Counts as finished goods",
+              "Qty","Workers","Worker count","Labour minutes","In","Out","Remarks"],
+      ...RPDATA.ent.map(r=>[r.day||"", r.serial||"", r.so_number||"", r.customer||"",
+        r.model||"", r.line||r.conveyor||"", r.stage||"(no stage)", r.counts?"yes":"no",
+        Number(r.qty||0), r.workers||"", Number(r.worker_count||0), Number(r.minutes||0),
+        String(r.start_time||"").slice(0,5), String(r.finish_time||"").slice(0,5), r.remarks||""])];
+    XLSX.utils.book_append_sheet(wb, W(XLSX.utils.aoa_to_sheet(e),
+      [11,16,12,24,24,10,16,12,9,28,8,9,8,8,30]), "Entries");
   }
 
   XLSX.writeFile(wb, `ProTrace_production_${RPFROM||"all"}_to_${RPTO||"all"}.xlsx`);
@@ -6063,7 +6156,7 @@ function nlcmSetup(){
 
 
 
-const NLC_BUILD = "2026-12-09 12:10";
+const NLC_BUILD = "2026-12-09 12:35";
 /* Baked into the file at export, unlike APP_VERSION which comes from the
    app_releases table and therefore reads the same before and after an
    upload. This is how you tell which build a browser actually has. */
