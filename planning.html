@@ -85,7 +85,6 @@
   .chip[data-tone="hold"]{background:var(--hold-bg); color:var(--hold)}
 
   /* kanban */
-  
   .kb{display:grid; grid-template-columns:repeat(4,1fr); gap:14px; align-items:start}
   .kb.kb5{grid-template-columns:repeat(5,minmax(0,1fr))}
   /* board zoom: --kbz scales type and padding so more columns fit on one screen */
@@ -2318,28 +2317,39 @@ function exportWarehouseQueue(rows){
   if(typeof XLSX === "undefined"){ banner("The spreadsheet library did not load. Check your connection and reload."); return; }
   const tick = v => v===true ? "available" : (v===false ? "not available" : "not checked");
   const num  = v => v==null || v==="" ? "" : Number(v);
+  /* The BOM quantity is per finished unit: a plan whose BOM says 2 LEDs is
+     2 LEDs for each piece, and the column used to be headed "LED qty", which
+     the warehouse read as the amount to pick. For a 500 piece order the amount
+     to pick is 1,000.
+     Both numbers are given now. Per unit is the BOM fact and is what you check
+     the BOM against. To issue is per unit times the planned quantity, and is
+     the number somebody acts on. With no planned quantity the total is left
+     blank rather than written as zero, because zero is a claim and blank is
+     the truth. */
+  const total = (per,qty) =>
+    (per==null||per===""||qty==null||qty==="") ? "" : Number(per)*Number(qty);
   const head=["SO","SAP SO","Customer","C.Ref","Model","Product","Planned qty","Planned date",
               "Stock status","Stock checked on","Stock checked by","Needs fabrication",
-              "Driver","Driver qty","Driver available",
-              "LED","LED qty","LED available",
-              "EM","EM qty","EM available",
-              "Housing","Housing qty","Housing available",
-              "Fabricated","Fabricated qty","Fabricated available",
+              "Driver","Driver per unit","Driver to issue","Driver available",
+              "LED","LED per unit","LED to issue","LED available",
+              "EM","EM per unit","EM to issue","EM available",
+              "Housing","Housing per unit","Housing to issue","Housing available",
+              "Fabricated","Fabricated per unit","Fabricated to issue","Fabricated available",
               "BOM remarks","Planning remarks","Cargo remarks","Cargo ETA"];
   const body=rows.map(p=>[
     p.odoo_so||"", p.sap_so||"", p.customer||"", p.c_ref||"", p.model||"", p.product_name||"",
     num(p.planned_qty), p.planned_date||"",
     p.bom_stock_status||"", String(p.stock_confirmed_at||"").slice(0,10), p.stock_confirmed_by||"",
     p.needs_fabrication?"yes":"no",
-    p.bom_driver||"",     num(p.bom_driver_qty),     tick(p.bom_driver_avail),
-    p.bom_led||"",        num(p.bom_led_qty),        tick(p.bom_led_avail),
-    p.bom_em||"",         num(p.bom_em_qty),         tick(p.bom_em_avail),
-    p.bom_housing||"",    num(p.bom_housing_qty),    tick(p.bom_housing_avail),
-    p.bom_fabricated||"", num(p.bom_fabricated_qty), tick(p.bom_fabricated_avail),
+    p.bom_driver||"",     num(p.bom_driver_qty),     total(p.bom_driver_qty,p.planned_qty),     tick(p.bom_driver_avail),
+    p.bom_led||"",        num(p.bom_led_qty),        total(p.bom_led_qty,p.planned_qty),        tick(p.bom_led_avail),
+    p.bom_em||"",         num(p.bom_em_qty),         total(p.bom_em_qty,p.planned_qty),         tick(p.bom_em_avail),
+    p.bom_housing||"",    num(p.bom_housing_qty),    total(p.bom_housing_qty,p.planned_qty),    tick(p.bom_housing_avail),
+    p.bom_fabricated||"", num(p.bom_fabricated_qty), total(p.bom_fabricated_qty,p.planned_qty), tick(p.bom_fabricated_avail),
     p.bom_remarks||"", p.plan_remarks||"", p.cargo_remarks||"", p.cargo_eta||""]);
   const ws=XLSX.utils.aoa_to_sheet([head,...body]);
   ws["!cols"]=[12,12,26,16,26,30,11,12,14,16,18,16,
-               18,10,14, 18,10,14, 18,10,14, 18,10,14, 18,12,16,
+               18,13,13,14, 18,13,13,14, 18,13,13,14, 18,13,13,14, 18,13,13,14,
                30,30,30,12].map(w=>({wch:w}));
   ws["!autofilter"]={ref:XLSX.utils.encode_range({s:{r:0,c:0},e:{r:Math.max(body.length,1),c:head.length-1}})};
   const wb=XLSX.utils.book_new();
@@ -2354,7 +2364,7 @@ function drawWarehouse(v){
     const has=!!(val&&String(val).trim());
     const checked=p[key+"_avail"]===true?"checked":"";
     return `<label class="wh-b${has?"":" empty"}${isFab?" fab":""}" title="${has?"Tick when this item is available":"No BOM value set"}">
-      <span class="wh-bl">${lbl}${qty?` <i>x${esc(qty)}</i>`:""}</span>
+      <span class="wh-bl">${lbl}${qty?` <i title="${esc(qty)} per unit${p.planned_qty?`, so ${fmt(Number(qty)*Number(p.planned_qty))} for ${fmt(p.planned_qty)} pieces`:""}">x${esc(qty)}${p.planned_qty?` = ${fmt(Number(qty)*Number(p.planned_qty))}`:""}</i>`:""}</span>
       <span class="wh-bv${has?"":" miss"}">${has?esc(val):"not set"}</span>
       ${has&&canAct?`<input type="checkbox" class="wh-av" data-av="${p.id}" data-k="${key}" ${checked}>`:""}
     </label>`;
@@ -2622,7 +2632,7 @@ function issuedReportModal(){
         <div><b>${fmt(LAST.length)}</b>issuance${LAST.length===1?"":"s"}</div>
         <div><b>${fmt(sos.size)}</b>order${sos.size===1?"":"s"}</div>
         <div><b>${fmt(lines)}</b>BOM line${lines===1?"":"s"}</div>
-        <div><b>${fmt(pieces)}</b>pieces issued</div>
+        <div title="Every BOM line added together: drivers, LEDs, housings and the rest. Not finished pieces."><b>${fmt(pieces)}</b>component lines</div>
       </div>
       <div class="tbl-wrap isr"><table><thead><tr>
         <th style="width:130px">WHEN</th><th style="width:110px">SO</th><th>CUSTOMER</th>
@@ -3694,7 +3704,7 @@ function nlcmSetup(){
 
 
 
-const NLC_BUILD = "2026-12-08 13:10";
+const NLC_BUILD = "2026-12-09 09:25";
 /* Baked into the file at export, unlike APP_VERSION which comes from the
    app_releases table and therefore reads the same before and after an
    upload. This is how you tell which build a browser actually has. */
