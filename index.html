@@ -2598,6 +2598,7 @@ async function renderStaff(){
         <button data-t="workers" class="${STAFFTAB==="workers"?"on":""}">Workers</button>
         <button data-t="foremen" class="${STAFFTAB==="foremen"?"on":""}">Foremen</button>
         <button data-t="stages"  class="${STAFFTAB==="stages"?"on":""}">Production stages</button>
+        <button data-t="breaks"  class="${STAFFTAB==="breaks"?"on":""}" title="Deducted from labour time on worker entries">Breaks</button>
       </div>
     </div>
     <div id="staffBody"><div class="spinner"></div></div>`);
@@ -2610,9 +2611,10 @@ async function renderStaff(){
 async function drawStaffAdmin(){
   const body=document.getElementById("staffBody");
   const canEdit=may("people","edit");
-  const [sR,gR]=await Promise.all([
+  const [sR,gR,bR]=await Promise.all([
     db.from("staff").select("*").order("full_name"),
-    db.from("production_stages").select("*").order("sort_order").then(r=>r,()=>({data:[],error:null}))
+    db.from("production_stages").select("*").order("sort_order").then(r=>r,()=>({data:[],error:null})),
+    db.from("production_breaks").select("*").order("starts").then(r=>r,e=>({data:[],error:e}))
   ]);
   if(sR.error){ body.innerHTML=`<div class="card"><div class="empty">Could not load the staff list: ${esc(sR.error.message)}</div></div>`; return; }
   STAFF=sR.data||[];
@@ -2629,6 +2631,7 @@ async function drawStaffAdmin(){
   const isW=s=>s.is_worker!==false, isF=s=>s.is_foreman===true;
 
   if(STAFFTAB==="stages"){ drawStages(body,canEdit,stageErr,call); return; }
+  if(STAFFTAB==="breaks"){ drawBreaks(body,canEdit,bR.error,bR.data||[],call); return; }
 
   const foremen=STAFFTAB==="foremen";
   const flag=foremen?isF:isW;
@@ -2737,6 +2740,83 @@ async function drawStaffAdmin(){
       p_active:s.active!==false, p_is_worker:isW(s), p_is_foreman:isF(s),
       p_employee_id:e.trim()||null },"Saved.");
   });
+}
+
+/* Breaks come off labour time. The minutes between a start and a finish are
+   the clock, not the work: a shift that runs through two breaks is credited
+   with time nobody was on the line, and pieces per labour hour is wrong in the
+   same direction every time.
+   A break bites only for the part of it inside the entry's own hours, so one
+   at 12:00 takes nothing off a shift that ended at 11:00. */
+const DOW=["Mon","Tue","Wed","Thu","Fri","Sat","Sun"];
+function drawBreaks(body,canEdit,err,rows,call){
+  if(err){
+    const missing=/does not exist|schema cache|relation/i.test(err.message||"");
+    body.innerHTML=`<div class="card"><div class="empty">${missing
+      ? "Run batch73.sql in Supabase to turn breaks on."
+      : "Could not load the breaks: "+esc(err.message)}</div></div>`;
+    return;
+  }
+  const live=rows.filter(b=>b.active!==false);
+  const gone=rows.filter(b=>b.active===false);
+  const mins=b=>{
+    const t=x=>{ const [h,m]=String(x||"0:0").split(":").map(Number); return h*60+m; };
+    return Math.max(0,t(b.ends)-t(b.starts));
+  };
+  const total=live.reduce((a,b)=>a+mins(b),0);
+  const days=b=>(!b.days||!b.days.length)?"every day":b.days.map(d=>DOW[d-1]).join(" ");
+  const t5=x=>String(x||"").slice(0,5);
+  const row=b=>`<tr${b.active===false?' style="opacity:.6"':''}>
+    <td><b>${esc(b.name||"")}</b>${b.active===false?' <span class="chip" data-tone="hold">off</span>':""}</td>
+    <td>${esc(t5(b.starts))} to ${esc(t5(b.ends))}</td>
+    <td class="num">${mins(b)} min</td>
+    <td>${esc(days(b))}</td>
+    <td class="num">${canEdit?`<button class="btn ghost sm" data-bk="${esc(b.id)}" data-on="${b.active===false?"1":"0"}">${b.active===false?"Turn on":"Turn off"}</button>`:""}</td>
+  </tr>`;
+  body.innerHTML=`
+    <div class="card"><h2>Breaks</h2><div class="pad">
+      <p class="hint" style="margin:0 0 12px">Time between a start and a finish on a worker entry is the clock, not the work. These windows are taken off it, so labour hours and pieces per labour hour mean hours actually worked.
+        A break only counts for the part of it that falls inside the entry's own hours, so one at 12:00 takes nothing off a shift that ended at 11:00.
+        Nothing is deducted until a break is added here, and quantities are never affected.</p>
+      ${live.length?`<p class="hint" style="margin:0 0 12px"><b>${total} minutes a day</b> come off a shift that spans all of them.</p>`:""}
+      ${canEdit?`<div class="row">
+        <div class="field"><label>Name</label><input id="bk-name" placeholder="Lunch"></div>
+        <div class="field"><label>From</label><input id="bk-from" type="time"></div>
+        <div class="field"><label>To</label><input id="bk-to" type="time"></div>
+      </div>
+      <div class="field"><label>Days</label>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:4px">
+          ${DOW.map((d,i)=>`<label class="radio"><input type="checkbox" class="bk-d" value="${i+1}"> ${d}</label>`).join("")}
+        </div>
+        <span class="hint">Leave all of them unticked for every day.</span></div>
+      <button class="btn primary" id="bk-add" style="margin-top:10px">Add break</button>`:""}
+    </div>
+    ${rows.length?`<div class="tbl-wrap"><table><thead><tr>
+      <th>Break</th><th style="width:170px">When</th><th class="num" style="width:90px">Length</th>
+      <th style="width:200px">Days</th><th style="width:120px"></th>
+    </tr></thead><tbody>${live.map(row).join("")}${gone.map(row).join("")}</tbody></table></div>`
+    :'<div class="empty">No breaks set, so nothing is deducted from labour time.</div>'}</div>`;
+
+  if(canEdit){
+    const add=document.getElementById("bk-add");
+    if(add) add.onclick=async()=>{
+      const name=document.getElementById("bk-name").value.trim();
+      const from=document.getElementById("bk-from").value;
+      const to=document.getElementById("bk-to").value;
+      if(!name){ banner("Name the break first."); return; }
+      if(!from||!to){ banner("Set both a start and an end."); return; }
+      if(to<=from){ banner("The break ends before it starts."); return; }
+      const days=[...document.querySelectorAll(".bk-d:checked")].map(c=>Number(c.value));
+      add.disabled=true;
+      await call("upsert_break",{ p_id:null, p_name:name, p_starts:from, p_ends:to,
+                                  p_days:days.length?days:null, p_sort:0 },
+                 `Break added. ${name} now comes off labour time.`);
+      add.disabled=false;
+    };
+    body.querySelectorAll("[data-bk]").forEach(b=>b.onclick=()=>
+      call("set_break_active",{ p_id:b.dataset.bk, p_active:b.dataset.on==="1" },
+           b.dataset.on==="1"?"Break turned back on.":"Break turned off. It stops coming off labour time."));
+  }
 }
 
 function drawStages(body,canEdit,stageErr,call){
@@ -3333,7 +3413,9 @@ function entriesHtml(){
       <th style="width:100px">Day</th><th style="min-width:140px">Serial</th><th>SO</th>
       <th>Customer</th><th>Model</th><th>Line</th><th>Stage</th>
       <th class="num">Qty</th><th class="num">Counts</th>
-      <th style="min-width:160px">Workers</th><th class="num">Labour</th>
+      <th style="min-width:160px">Workers</th>
+      <th class="num" title="Time between start and finish, less any breaks set on the People screen">Labour</th>
+      <th class="num" title="Break time taken off this entry">Break</th>
       <th class="num">In</th><th class="num">Out</th><th>Remarks</th>
     </tr></thead><tbody>
     ${rows.map(r=>`<tr${r.counts?"":' style="opacity:.62"'}>
@@ -3348,6 +3430,7 @@ function entriesHtml(){
       <td class="num">${r.counts?'<span class="chip" data-tone="ok">yes</span>':'<span class="chip">no</span>'}</td>
       <td>${esc(r.workers||"")}</td>
       <td class="num">${Number(r.minutes)?hhmm(r.minutes):""}</td>
+      <td class="num" style="color:var(--muted)">${Number(r.break_mins)?r.break_mins+" min":""}</td>
       <td class="num">${esc(String(r.start_time||"").slice(0,5))}</td>
       <td class="num">${esc(String(r.finish_time||"").slice(0,5))}</td>
       <td>${esc(r.remarks||"")}</td>
@@ -3510,13 +3593,14 @@ function exportReport(){
   // the ledger itself, which is the sheet somebody checking a figure wants
   if((RPDATA.ent||[]).length){
     const e=[["Day","Serial","SO","Customer","Model","Line","Stage","Counts as finished goods",
-              "Qty","Workers","Worker count","Labour minutes","In","Out","Remarks"],
+              "Qty","Workers","Worker count","Labour minutes","Break minutes","In","Out","Remarks"],
       ...RPDATA.ent.map(r=>[r.day||"", r.serial||"", r.so_number||"", r.customer||"",
         r.model||"", r.line||r.conveyor||"", r.stage||"(no stage)", r.counts?"yes":"no",
         Number(r.qty||0), r.workers||"", Number(r.worker_count||0), Number(r.minutes||0),
+        Number(r.break_mins||0),
         String(r.start_time||"").slice(0,5), String(r.finish_time||"").slice(0,5), r.remarks||""])];
     XLSX.utils.book_append_sheet(wb, W(XLSX.utils.aoa_to_sheet(e),
-      [11,16,12,24,24,10,16,12,9,28,8,9,8,8,30]), "Entries");
+      [11,16,12,24,24,10,16,12,9,28,8,9,9,8,8,30]), "Entries");
   }
 
   XLSX.writeFile(wb, `ProTrace_production_${RPFROM||"all"}_to_${RPTO||"all"}.xlsx`);
@@ -6156,7 +6240,7 @@ function nlcmSetup(){
 
 
 
-const NLC_BUILD = "2026-12-09 12:35";
+const NLC_BUILD = "2026-12-09 13:15";
 /* Baked into the file at export, unlike APP_VERSION which comes from the
    app_releases table and therefore reads the same before and after an
    upload. This is how you tell which build a browser actually has. */
