@@ -3103,6 +3103,7 @@ async function renderReport(){
         <button data-t="daily" class="${RPTAB==="daily"?"on":""}">By day</button>
         <button data-t="week"  class="${RPTAB==="week"?"on":""}">By week</button>
         <button data-t="att"   class="${RPTAB==="att"?"on":""}">Attendance</button>
+        <button data-t="plan"  class="${RPTAB==="plan"?"on":""}" title="Of the orders planned for these weeks, how much was made in the week it was planned for">Against plan</button>
       </div>
       <div class="field" style="max-width:170px"><label>From</label><input id="rp-from" type="date" value="${esc(RPFROM)}"></div>
       <div class="field" style="max-width:170px"><label>To</label><input id="rp-to" type="date" value="${esc(RPTO)}"></div>
@@ -3130,11 +3131,13 @@ async function drawReport(){
   const body=document.getElementById("rpBody");
   body.innerHTML=`<div class="spinner"></div>`;
   const args={ p_from:RPFROM||null, p_to:RPTO||null };
-  const [dR,aR,wR,mR]=await Promise.all([
+  const [dR,aR,wR,mR,adhR,offR]=await Promise.all([
     db.rpc("production_daily",args),
     db.rpc("production_attendance",args),
     db.rpc("production_day_workers",args).then(r=>r,()=>({data:null})),
-    db.rpc("pts_counting_mode").then(r=>r,()=>({data:null}))
+    db.rpc("pts_counting_mode").then(r=>r,()=>({data:null})),
+    db.rpc("week_adherence",args).then(r=>r,e=>({data:null,error:e})),
+    db.rpc("off_week_records",args).then(r=>r,e=>({data:null,error:e}))
   ]);
   if(dR.error){
     const missing=/function|does not exist|schema cache/i.test(dR.error.message||"");
@@ -3144,14 +3147,28 @@ async function drawReport(){
     return;
   }
   RPDATA={ daily:dR.data||[], att:aR.data||[],
-           byDay:Object.fromEntries(((wR&&wR.data)||[]).map(x=>[x.day,x])) };
+           byDay:Object.fromEntries(((wR&&wR.data)||[]).map(x=>[x.day,x])),
+           adh:(adhR&&!adhR.error&&adhR.data&&adhR.data[0])?adhR.data[0]:null,
+           off:(offR&&!offR.error)?(offR.data||[]):[],
+           adhErr:(adhR&&adhR.error)?String(adhR.error.message||""):null };
   // said from what the database reports rather than from what the stage list
   // looks like, because the two disagreeing is the whole problem
   const mode=(mR&&mR.data&&mR.data[0])||null;
-  const warn=(mode && !mode.final_stage && Number(mode.staged_entries)>0)
-    ? `<div class="banner show err">No stage is marked as final assembly, so every entry is being counted. ${nfm(mode.staged_entries)} entries carry a stage, and a job that crossed two of them is counted twice in these figures. Set the final assembly stage on the People screen, Production stages tab.</div>`
-    : "";
-  body.innerHTML=warn+(RPTAB==="att"?attHtml():RPTAB==="week"?weekHtml():dailyHtml());
+  /* Two different warnings, because they are two different faults.
+     No final stage marked: everything counts, so a job across two stages is
+     counted twice.
+     A blank stage always counts as finished goods, which is deliberate for
+     entries made before stages existed. But a record carrying both a blank
+     entry and a final assembly one counts both, and if those are the same
+     pieces logged twice the figure is double. That one is worth naming with a
+     number rather than left to be discovered. */
+  let warn="";
+  if(mode && !mode.final_stage && Number(mode.staged_entries)>0){
+    warn=`<div class="banner show err">No stage is marked as final assembly, so every entry is being counted. ${nfm(mode.staged_entries)} entries carry a stage, and a job that crossed two of them is counted twice in these figures. Set the final assembly stage on the People screen, Production stages tab.</div>`;
+  } else if(mode && mode.final_stage && Number(mode.mixed_records)>0){
+    warn=`<div class="banner show warn">An entry with no stage always counts as finished goods, which is right for entries made before stages existed. ${nfm(mode.mixed_records)} record${Number(mode.mixed_records)===1?" carries":"s carry"} both a blank entry and a ${esc(mode.final_stage)} entry, so both are counted. If those are the same pieces logged twice, ${nfm(mode.mixed_blank_qty)} pieces are being counted twice. Giving the blank entries their real stage fixes it.</div>`;
+  }
+  body.innerHTML=warn+(RPTAB==="att"?attHtml():RPTAB==="plan"?planHtml():RPTAB==="week"?weekHtml():dailyHtml());
   const x=document.getElementById("rp-xls");
   if(x) x.onclick=exportReport;
 }
@@ -3261,6 +3278,63 @@ function weekHtml(){
     </tbody></table></div></div>`;
 }
 
+/* Of the orders planned for the weeks in this range, how much was actually
+   made in the week it was planned for. Weeks are ISO weeks, Monday to Sunday,
+   the same weeks the board and the filters use.
+   This is scoped by the PLANNED week, not by when the work happened, because
+   the question is about the plan holding. An order planned for week 48 and
+   finished in week 50 belongs to week 48's adherence however late it ran. */
+function planHtml(){
+  const a=RPDATA.adh;
+  if(!a){
+    const missing=/function|does not exist|schema cache/i.test(RPDATA.adhErr||"");
+    return RPSTYLE+`<div class="card"><div class="empty">${missing
+      ? "Run batch70.sql in Supabase to turn this view on."
+      : "Could not load it: "+esc(RPDATA.adhErr||"no data")}</div></div>`;
+  }
+  const withWork=Number(a.records_with_work||0);
+  const outside=Number(a.any_outside||0);
+  const onTime=Number(a.on_time||0);
+  const pct=withWork?Math.round(onTime/withWork*100):null;
+  const qIn=Number(a.qty_in_week||0), qOut=Number(a.qty_outside||0);
+  const qPct=(qIn+qOut)?Math.round(qIn/(qIn+qOut)*100):null;
+  const off=RPDATA.off||[];
+  return RPSTYLE+`
+    <div class="rp-tiles">
+      <div><b>${nfm(a.records_planned)}</b><span>orders planned in these weeks</span></div>
+      <div><b>${nfm(outside)}</b><span>produced outside their planned week</span></div>
+      <div><b>${pct==null?"\u2013":pct+"%"}</b><span>kept to the week</span></div>
+      <div><b>${nfm(qOut)}</b><span>pieces made outside the week</span></div>
+      <div><b>${qPct==null?"\u2013":qPct+"%"}</b><span>of pieces made on plan</span></div>
+      <div><b>${a.avg_days_late==null?"\u2013":a.avg_days_late}</b><span>average days late</span></div>
+      <div><b>${nfm(a.worst_days_late)}</b><span>worst, in days</span></div>
+    </div>
+    <p class="hint">Weeks run Monday to Sunday. An order is counted against the week it is planned for, however late it ran, so week 48 owns an order planned for week 48 even if it was finished in week 50. ${nfm(a.records_planned-withWork)} of these have nothing logged against them at all and are not in the percentages. ${nfm(a.none_in_week)} had nothing made in their planned week. ${nfm(a.made_early)} were started before it.</p>
+    ${off.length?`
+    <div class="card"><h2>The ones that ran outside their week</h2>
+    <div class="tbl-wrap"><table><thead><tr>
+      <th style="min-width:150px">Serial</th><th>SO</th><th>Customer</th><th>Model</th>
+      <th>Planned week</th><th class="num">Planned</th>
+      <th class="num" title="Pieces made inside the planned week">In week</th>
+      <th class="num" title="Pieces made outside it">Outside</th>
+      <th class="num">First day</th><th class="num">Last day</th>
+      <th class="num" title="Days past the end of the planned week that the last piece was made">Days late</th>
+    </tr></thead><tbody>
+    ${off.map(r=>`<tr>
+      <td><b>${esc(r.serial||"")}</b></td><td>${esc(r.so_number||"")}</td>
+      <td>${esc(r.customer||"")}</td><td>${esc(r.model||"")}</td>
+      <td>${esc(r.planned_week||"")}</td>
+      <td class="num">${nfm(r.planned_qty)}</td>
+      <td class="num">${nfm(r.qty_in_week)}</td>
+      <td class="num"><b>${nfm(r.qty_outside)}</b></td>
+      <td class="num">${esc(r.first_day||"")}</td>
+      <td class="num">${esc(r.last_day||"")}</td>
+      <td class="num">${r.days_late==null?(r.days_early==null?"":"-"+r.days_early+" early"):nfm(r.days_late)}</td>
+    </tr>`).join("")}
+    </tbody></table></div></div>`
+    :'<div class="card"><div class="empty">Everything planned for these weeks was made inside its own week.</div></div>'}`;
+}
+
 function attHtml(){
   const rows=RPDATA.att;
   if(!rows.length) return RPSTYLE+`<div class="card"><div class="empty">No attendance in this range. Attendance is worked out from worker entries, so a day with no entries shows nobody.</div></div>`;
@@ -3273,11 +3347,12 @@ function attHtml(){
       <div><b>${hhmm(rows.reduce((a,r)=>a+Number(r.minutes||0),0))}</b><span>labour logged</span></div>
       <div><b>${nfm(Math.round(rows.length/days.length))}</b><span>average people per day</span></div>
     </div>
-    <p class="hint">Attendance is derived from the work logged, not from a clock. Somebody who was in but has no entry against them does not appear, and an entry naming four people counts as four people present sharing that batch.</p>
+    <p class="hint">Attendance is derived from the work logged, not from a clock. Somebody who was in but has no entry against them does not appear, and an entry naming four people counts as four people present sharing that batch. Presence counts work at any stage; pieces count the final assembly stage only, so a full day on an earlier stage shows as present with no pieces against it.</p>
     <div class="card"><h2>Who was in</h2>
     <div class="tbl-wrap"><table><thead><tr>
       <th style="min-width:160px">Worker</th><th>Employee ID</th>
-      <th class="num">Entries</th><th class="num">Records</th><th class="num">Pieces</th>
+      <th class="num">Entries</th><th class="num">Records</th>
+      <th class="num" title="Final assembly stage only, so it matches the produced figures elsewhere. Work at an earlier stage counts as presence and labour, not as pieces.">Pieces (final stage)</th>
       <th class="num">Labour</th><th class="num">First in</th><th class="num">Last out</th>
     </tr></thead><tbody>
     ${days.map(d=>{
@@ -3325,6 +3400,31 @@ function exportReport(){
       r.full_name||"", r.employee_id||"", Number(r.entries||0), Number(r.records||0),
       Number(r.produced_qty||0), Number(r.minutes||0), (r.first_in||"").slice(0,5), (r.last_out||"").slice(0,5)])];
   XLSX.utils.book_append_sheet(wb, W(XLSX.utils.aoa_to_sheet(a),[12,12,24,13,9,9,10,10,10,10]), "Attendance");
+
+  // the orders that ran outside their planned week, so the sheet carries the
+  // same four views the screen does rather than three of them
+  if((RPDATA.off||[]).length || RPDATA.adh){
+    const ad=RPDATA.adh||{};
+    const o=[["Orders planned in these weeks", Number(ad.records_planned||0)],
+             ["Of those, anything logged against them", Number(ad.records_with_work||0)],
+             ["Made entirely inside their planned week", Number(ad.on_time||0)],
+             ["Produced outside their planned week", Number(ad.any_outside||0)],
+             ["Nothing made in the planned week at all", Number(ad.none_in_week||0)],
+             ["Pieces made inside the planned week", Number(ad.qty_in_week||0)],
+             ["Pieces made outside it", Number(ad.qty_outside||0)],
+             ["Average days late", ad.avg_days_late==null?"":Number(ad.avg_days_late)],
+             ["Worst, in days", Number(ad.worst_days_late||0)],
+             [],
+             ["Serial","SO","Customer","Model","Planned week","Planned qty",
+              "In week","Outside","First day","Last day","Days late","Days early"],
+             ...(RPDATA.off||[]).map(r=>[r.serial||"", r.so_number||"", r.customer||"", r.model||"",
+               r.planned_week||"", Number(r.planned_qty||0), Number(r.qty_in_week||0),
+               Number(r.qty_outside||0), r.first_day||"", r.last_day||"",
+               r.days_late==null?"":Number(r.days_late),
+               r.days_early==null?"":Number(r.days_early)])];
+    XLSX.utils.book_append_sheet(wb, W(XLSX.utils.aoa_to_sheet(o),
+      [18,12,24,24,13,11,10,10,11,11,10,10]), "Against plan");
+  }
 
   XLSX.writeFile(wb, `ProTrace_production_${RPFROM||"all"}_to_${RPTO||"all"}.xlsx`);
 }
@@ -4766,21 +4866,30 @@ function editEntry(w, loggedTotal){
        should say when it happened. */
     const wanted=fields.work_date;
     const before=String(w.work_date||"").slice(0,10);
+    const wantStage=fields.stage||"";
+    const beforeStage=w.stage||"";
+    const fail=(what,e,batch)=>{
+      btn.disabled=false; btn.textContent="Save entry";
+      msg.className="banner show err";
+      msg.textContent=/could not find the function/i.test(e.message||"")
+        ? `Everything else was saved, but ${what} could not be changed: ${batch} has not been run yet.`
+        : `Everything else was saved, but ${what} could not be changed: ${e.message}`;
+      loadWorkers();
+    };
     if(wanted && wanted!==before){
       const { error:de }=await db.rpc("set_worker_entry_date",{ p_id:w.id, p_day:wanted });
-      if(de){
-        btn.disabled=false; btn.textContent="Save entry";
-        msg.className="banner show err";
-        msg.textContent=/could not find the function/i.test(de.message||"")
-          ? "Everything else was saved, but the day could not be moved: batch68.sql has not been run yet."
-          : "Everything else was saved, but the day could not be moved: "+de.message;
-        loadWorkers();
-        return;
-      }
+      if(de) return fail("the day", de, "batch68.sql");
+    }
+    if(wantStage!==beforeStage){
+      const { error:se }=await db.rpc("set_worker_entry_stage",{ p_id:w.id, p_stage:wantStage||null });
+      if(se) return fail("the stage", se, "batch71.sql");
     }
     btn.disabled=false; btn.textContent="Save entry";
     m.close(); loadWorkers();
-    banner(wanted&&wanted!==before?`Entry updated and moved to ${wanted}.`:"Entry updated.",true);
+    const did=[];
+    if(wanted&&wanted!==before) did.push(`moved to ${wanted}`);
+    if(wantStage!==beforeStage) did.push(wantStage?`set to ${wantStage}`:"stage cleared");
+    banner(did.length?`Entry updated, ${did.join(" and ")}.`:"Entry updated.",true);
   };
 }
 
@@ -5954,7 +6063,7 @@ function nlcmSetup(){
 
 
 
-const NLC_BUILD = "2026-12-09 10:40";
+const NLC_BUILD = "2026-12-09 12:10";
 /* Baked into the file at export, unlike APP_VERSION which comes from the
    app_releases table and therefore reads the same before and after an
    upload. This is how you tell which build a browser actually has. */
