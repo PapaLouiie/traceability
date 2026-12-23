@@ -826,16 +826,15 @@ async function consoleCreateMO(btn){
     btn.disabled=false; btn.textContent=lbl;
     return banner("The plan is missing "+miss.join(", ")+". Fill that in on the planning board, then try again.");
   }
-  // odoo-sync refuses unless stock is confirmed. Saying so here saves a round
-  // trip to Odoo that can only come back as an error.
-  if(plan.bom_stock_status!=="In Stock"){
-    btn.disabled=false; btn.textContent=lbl;
-    return banner(`Odoo will not take the MO until the BOM stock is confirmed in PTS. This plan is ${plan.bom_stock_status?String(plan.bom_stock_status).toLowerCase():"not checked"}. The warehouse confirms it from the warehouse queue.`);
-  }
+  const stockWarn = plan.bom_stock_status!=="In Stock"
+    ? `BOM stock is ${plan.bom_stock_status?String(plan.bom_stock_status).toLowerCase():"not confirmed"} on this plan. `
+      +`The MO will still be created, but the material may not be there to build it.\n\n`
+    : "";
 
   const q=plan.planned_qty==null?plan.so_qty:plan.planned_qty;
   const ok=confirm(`Create a draft MO in Odoo?\n\n  ${plan.product_name||plan.model||r.model||""}\n`+
-    `  Qty ${q}, scheduled ${plan.planned_date}\n\nIt is created in Draft. Nothing is confirmed automatically.`);
+    `  Qty ${q}, scheduled ${plan.planned_date}\n\n`+stockWarn+
+    `It is created in Draft. Nothing is confirmed automatically.`);
   if(!ok){ btn.disabled=false; btn.textContent=lbl; return; }
 
   btn.textContent="Creating in Odoo\u2026";
@@ -1276,7 +1275,7 @@ function drawHist(){
       <td><b>${esc(r.serial||"")}</b></td>
       <td>${esc(r.production_date||"")}</td>
       <td>${esc(r.so_number||"")}</td>
-      <td>${esc(r.mo_number||"")}</td>
+      <td>${r.mo_number?moLink(r,`<span class="mobadge">\u2699 ${esc(r.mo_number)}</span>`):""}</td>
       <td>${esc(r.model||"")}<div class="meta">${esc(r.product_name||"")}</div></td>
       <td>${esc(r.customer||"")}<div class="meta">${esc(r.customer_reference||r.plan_c_ref||"")}</div></td>
       <td style="text-align:center">${r.planned_qty==null?"":esc(r.planned_qty)}</td>
@@ -1702,10 +1701,19 @@ async function renderHome(){
   const lb=document.getElementById("linesBtn"); if(lb) lb.onclick=renderLines;
 
 
-  const searchCtl=chipSearch("searchBox","search",q=>{ HOME_TERMS=searchCtl.terms(); loadList(q.trim()); },false);
-  searchCtl.set(HOME_TERMS);
+  const searchCtl=chipSearch("searchBox","search",q=>{
+    HOME_TERMS=searchCtl.terms(); HOME_TEXT=searchCtl.raw(); loadList(q.trim()); },false);
+  searchCtl.set(HOME_TERMS, HOME_TEXT);
   window.__homeSearch=searchCtl;
-  document.getElementById("searchBtn").onclick=()=>{ searchCtl.commit(); loadList(searchCtl.get().trim()); };
+  // typing is remembered as it happens, so a search that was never committed
+  // to a chip is still there on the way back from a record
+  document.getElementById("search").addEventListener("input",e=>{ HOME_TEXT=e.target.value; });
+  // commit returns false when the box is empty, which is the normal state once
+  // a search has become a chip. It used to return early and leave the button
+  // doing nothing, so the only way to re-run a search was to retype it.
+  document.getElementById("searchBtn").onclick=()=>{
+    if(!searchCtl.commit()){ HOME_TERMS=searchCtl.terms(); HOME_TEXT=searchCtl.raw();
+                             loadList(searchCtl.get().trim()); } };
   const applyFil=()=>{ listFilter.month=document.getElementById("f-month").value; listFilter.year=document.getElementById("f-year").value; listFilter.tag=document.getElementById("f-tag").value; listFilter.kind=document.getElementById("f-kind").value; listFilter.status=document.getElementById("f-status").value; listFilter.qr=document.getElementById("f-qr").value; LPAGE=30; listFilter.sort=document.getElementById("f-sort").value; loadList((window.__homeSearch?window.__homeSearch.get():"").trim()); };
   document.getElementById("f-month").onchange=applyFil;
   document.getElementById("f-year").onchange=applyFil;
@@ -1743,7 +1751,7 @@ async function renderHome(){
   document.getElementById("f-month").value=listFilter.month; document.getElementById("f-year").value=listFilter.year; document.getElementById("f-day").value=listFilter.day||""; document.getElementById("f-from").value=listFilter.from||""; document.getElementById("f-to").value=listFilter.to||""; paintWeekChips(); document.getElementById("f-tag").value=listFilter.tag||""; document.getElementById("f-kind").value=listFilter.kind||""; document.getElementById("f-status").value=listFilter.status||"open"; document.getElementById("f-qr").value=listFilter.qr||""; document.getElementById("f-sort").value=listFilter.sort||"production_date|desc";
   document.getElementById("clearFil").onclick=()=>{ listFilter={year:"",month:"",weeks:[],day:"",from:"",to:"",tag:"",kind:"",status:"open",qr:"",sort:"production_date|desc"}; ["f-month","f-year","f-week","f-day","f-from","f-to","f-tag","f-kind","f-qr"].forEach(id=>{const el=document.getElementById(id); if(el) el.value="";}); paintWeekChips(); document.getElementById("f-status").value="open"; document.getElementById("f-sort").value="production_date|desc"; loadList((window.__homeSearch?window.__homeSearch.get():"").trim()); };
   document.getElementById("exportBtn").onclick=openExport;
-  loadList("");
+  loadList(searchCtl.get().trim());
 }
 
 function monthRange(year,month){
@@ -2211,9 +2219,14 @@ function chipSearch(boxId, inputId, onChange, live){
   });
   if(live) inp.addEventListener("input",()=>onChange(all()));
   box.addEventListener("click",()=>inp.focus());
-  return { get:all, set:a=>{ terms=a.slice(); draw(); }, commit, terms:()=>terms.slice() };
+  return { get:all, set:(a,text)=>{ terms=a.slice(); if(text!=null) inp.value=text; draw(); },
+           commit, terms:()=>terms.slice(), raw:()=>inp.value };
 }
-let HOME_TERMS=[];   // records search chips survive navigation
+// The records search survives navigation. Two things have to survive, not one:
+// the chips somebody has committed, and whatever is still sitting in the box
+// uncommitted. Restoring only the chips is what made the box look like it had
+// kept the search while the list underneath had forgotten it.
+let HOME_TERMS=[], HOME_TEXT="";
 
 function modal(title, bodyHTML){
   const bg=document.createElement("div"); bg.className="modal-bg";
@@ -3690,6 +3703,84 @@ async function renderEmails(){
   if(EMTAB==="people") await drawEmailPeople(); else await drawEmails();
 }
 
+/* ---------------- the sales coordinator for a region ----------------
+   The region arrives on the plan as the name of the Odoo Sales Team, which is
+   free text somebody can rename in Odoo on any given afternoon. So PTS maps
+   each team name it has actually seen to East, West or Central, and the
+   coordinators hang off those three rather than off a string from Odoo.
+
+   The mapping table lists the team names found on real plans, with a count,
+   rather than asking anybody to type one from memory. A name nobody has
+   mapped is not guessed at: it says so, and no coordinator is added for it. */
+const REGIONS=["East","West","Central"];
+function regionHtml(gR, tR, canEdit){
+  const gone = e => /relation|function|does not exist|schema cache/i.test(String(e&&e.message||""));
+  if((gR&&gR.error&&gone(gR.error)) || (tR&&tR.error&&gone(tR.error))){
+    return `<div class="card"><h2>By region</h2><div class="pad">
+      <div class="empty">Run batch76.sql in Supabase to turn this on.</div></div></div>`;
+  }
+  if(gR&&gR.error) return `<div class="card"><h2>By region</h2><div class="pad">
+    <div class="empty">Could not load it: ${esc(gR.error.message||"")}</div></div></div>`;
+
+  const contacts=(gR&&gR.data)||[];
+  const seen=(tR&&tR.data)||[];
+  const unmapped=seen.filter(t=>!t.region);
+  const byRegion=r=>contacts.filter(c=>c.region===r);
+  const KIND={ to:"Addressed", cc:"Copied", bcc:"Blind copied" };
+
+  const teamRow=t=>`<tr${t.region?"":' style="background:var(--warn-bg,transparent)"'}>
+    <td><b>${esc(t.raw||"")}</b></td>
+    <td style="text-align:center">${nfm(t.plans)}</td>
+    <td style="color:var(--muted)">${esc(t.latest||"")}</td>
+    <td>${canEdit?`<select data-team="${esc(t.raw)}">
+        <option value=""${t.region?"":" selected"}>Not mapped</option>
+        ${REGIONS.map(r=>`<option value="${r}"${t.region===r?" selected":""}>${r}</option>`).join("")}
+      </select>`:(t.region?esc(t.region):'<span class="chip" data-tone="hold">not mapped</span>')}</td>
+  </tr>`;
+
+  const cRow=c=>`<tr${c.active===false?' style="opacity:.55"':''}>
+    <td><span class="chip" data-tone="info">${esc(c.region)}</span></td>
+    <td style="white-space:nowrap"><b>${esc(c.email)}</b>${c.active===false?' <span class="chip" data-tone="hold">off</span>':""}</td>
+    <td>${esc(c.name||"")}<div class="emq-sub">${esc(c.note||"")}</div></td>
+    <td style="white-space:nowrap">${canEdit?`
+      <select data-ckind="${c.id}">${Object.entries(KIND).map(([k,l])=>
+        `<option value="${k}"${(c.kind||"cc")===k?" selected":""}>${l}</option>`).join("")}</select>`
+      :esc(KIND[c.kind||"cc"]||c.kind)}</td>
+    <td style="white-space:nowrap">${canEdit?`
+      <button class="btn ghost sm" data-coff="${c.id}" data-to="${c.active===false?"1":"0"}">${c.active===false?"Turn on":"Turn off"}</button>
+      <button class="btn danger" data-crm="${c.id}">Remove</button>`:""}</td>
+  </tr>`;
+
+  return `<div class="card"><h2>By region</h2><div class="pad">
+    <p class="hint" style="margin:0 0 12px">Each region has a sales coordinator who is written to for every order in that region, on top of the salesperson and the list above rather than instead of them. This covers the completion email and the partial batch emails.</p>
+
+    <h3 style="margin:14px 0 6px;font-size:14px">Which Odoo sales team is which region</h3>
+    <p class="hint" style="margin:0 0 10px">The region comes from the Sales Team on the Odoo order. These are the team names that have actually turned up on plans. A team nobody has mapped gets no coordinator, and the email still goes out to everyone else as it does today.${
+      unmapped.length?` <b>${nfm(unmapped.length)}</b> ${unmapped.length===1?"is":"are"} not mapped yet.`:""}</p>
+    <div class="tbl-wrap"><table><thead><tr>
+      <th>Odoo sales team</th><th style="width:90px;text-align:center">Plans</th>
+      <th style="width:120px">Latest</th><th style="width:170px">Region</th>
+    </tr></thead><tbody>${seen.length?seen.map(teamRow).join("")
+      :`<tr><td colspan="4" style="color:var(--muted)">No plan carries a sales team yet, so there is nothing to map. It arrives with the next Odoo sync.</td></tr>`}</tbody></table></div>
+
+    <h3 style="margin:20px 0 6px;font-size:14px">The coordinators</h3>
+    ${canEdit?`<div class="row">
+      <div class="field"><label>Region</label><select id="rc-region">${REGIONS.map(r=>`<option value="${r}">${r}</option>`).join("")}</select></div>
+      <div class="field"><label>Email</label><input id="rc-email" type="email" placeholder="name@nlc.com.sa"></div>
+      <div class="field"><label>Name</label><input id="rc-name" placeholder="Sales coordinator"></div>
+      <div class="field"><label>Why they are on it</label><input id="rc-note" placeholder="Eastern region coordinator"></div>
+      <div class="field"><label>How</label><select id="rc-kind">${Object.entries(KIND).map(([k,l])=>
+        `<option value="${k}"${k==="cc"?" selected":""}>${l}</option>`).join("")}</select></div>
+    </div>
+    <button class="btn primary" id="rc-add">Add the coordinator</button>`:""}
+    <div class="tbl-wrap" style="margin-top:12px"><table><thead><tr>
+      <th style="width:100px">Region</th><th>Email</th><th>Name</th>
+      <th style="width:150px">How</th><th style="width:200px"></th>
+    </tr></thead><tbody>${contacts.length?contacts.map(cRow).join("")
+      :`<tr><td colspan="5" style="color:var(--muted)">No coordinators yet, so nobody is added for a region.</td></tr>`}</tbody></table></div>
+  </div></div>`;
+}
+
 /* ---------------- who the completion email goes to ----------------
    The salesperson comes off the Odoo order and is not listed here, because it
    changes per order. Everything on this screen is the fixed part. */
@@ -3697,9 +3788,12 @@ async function drawEmailPeople(){
   const body=document.getElementById("emBody");
   const canEdit=may("admin","edit");
 
-  const [cR,sR]=await Promise.all([
+  const [cR,sR,gR,tR]=await Promise.all([
     db.from("pts_notify_recipients").select("*").order("kind").order("email"),
-    db.from("pts_notify_settings").select("*").eq("id",1).maybeSingle()
+    db.from("pts_notify_settings").select("*").eq("id",1).maybeSingle(),
+    db.from("pts_region_contacts").select("*").order("region").order("email")
+      .then(r=>r,e=>({data:null,error:e})),
+    db.rpc("pts_region_seen").then(r=>r,e=>({data:null,error:e}))
   ]);
   if(cR.error){
     const missing=/relation|does not exist|schema cache/i.test(cR.error.message||"");
@@ -3750,7 +3844,9 @@ async function drawEmailPeople(){
     </div>
     <div class="tbl-wrap"><table><thead><tr><th>Email</th><th>Name</th><th style="width:150px">How</th><th style="width:200px"></th></tr></thead>
       <tbody>${rows.length?rows.map(row).join(""):`<tr><td colspan="4" style="color:var(--muted)">Nobody is copied yet, so only the salesperson is told.</td></tr>`}</tbody></table></div>
-    </div>`;
+    </div>
+
+    ${regionHtml(gR,tR,canEdit)}`;
 
   if(!canEdit) return;
 
@@ -3795,6 +3891,46 @@ async function drawEmailPeople(){
     const r=rows.find(x=>String(x.id)===b.dataset.rm);
     if(!confirm(`Remove ${r.email} from the list?\n\nTurn them off instead if this might be temporary.`)) return;
     save("remove_notify_recipient",{ p_id:r.id }, `${r.email} removed.`);
+  });
+
+  /* ---- by region ---- */
+  const creg=(gR&&gR.data)||[];
+  body.querySelectorAll("[data-team]").forEach(sel=>sel.onchange=()=>{
+    const team=sel.dataset.team;
+    save("set_region_map",{ p_raw:team, p_region:sel.value||null },
+      sel.value ? `${team} is in the ${sel.value} region.`
+                : `${team} is no longer mapped, so no coordinator is added for it.`);
+  });
+  const radd=document.getElementById("rc-add");
+  if(radd) radd.onclick=async()=>{
+    const e=document.getElementById("rc-email").value.trim();
+    if(!e.includes("@")){ banner("Type an email address first."); return; }
+    radd.disabled=true;
+    const reg=document.getElementById("rc-region").value;
+    await save("upsert_region_contact",{ p_id:null, p_region:reg, p_email:e,
+      p_name:document.getElementById("rc-name").value.trim()||null,
+      p_note:document.getElementById("rc-note").value.trim()||null,
+      p_kind:document.getElementById("rc-kind").value, p_active:true },
+      `${e} is now the ${reg} coordinator.`);
+    radd.disabled=false;
+  };
+  const cfind=id=>creg.find(x=>String(x.id)===String(id));
+  body.querySelectorAll("[data-ckind]").forEach(sel=>sel.onchange=()=>{
+    const c=cfind(sel.dataset.ckind); if(!c) return;
+    save("upsert_region_contact",{ p_id:c.id, p_region:c.region, p_email:c.email,
+      p_name:c.name, p_note:c.note, p_kind:sel.value, p_active:c.active }, "Saved.");
+  });
+  body.querySelectorAll("[data-coff]").forEach(b=>b.onclick=()=>{
+    const c=cfind(b.dataset.coff); if(!c) return;
+    const on=b.dataset.to==="1";
+    save("upsert_region_contact",{ p_id:c.id, p_region:c.region, p_email:c.email,
+      p_name:c.name, p_note:c.note, p_kind:c.kind, p_active:on },
+      on?`${c.email} is back on for ${c.region}.`:`${c.email} will not be written to for ${c.region}.`);
+  });
+  body.querySelectorAll("[data-crm]").forEach(b=>b.onclick=()=>{
+    const c=cfind(b.dataset.crm); if(!c) return;
+    if(!confirm(`Remove ${c.email} as the ${c.region} coordinator?\n\nTurn them off instead if this might be temporary.`)) return;
+    save("remove_region_contact",{ p_id:c.id }, `${c.email} removed from ${c.region}.`);
   });
 }
 
@@ -6296,7 +6432,7 @@ function nlcmSetup(){
 
 
 
-const NLC_BUILD = "2026-12-09 15:10";
+const NLC_BUILD = "2026-12-16 14:30";
 /* Baked into the file at export, unlike APP_VERSION which comes from the
    app_releases table and therefore reads the same before and after an
    upload. This is how you tell which build a browser actually has. */
